@@ -1,0 +1,36 @@
+[package]
+name = "chatum"
+version = "0.5.2"
+edition = "2024"
+authors = ["krse"]
+description = "A small encrypted 1:1 chat for Linux and FreeBSD without its own server"
+license = "MIT"
+repository = "https://github.com/dkrse/chatum"
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+ratatui = "0.30"
+ring = "0.17.14"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+rustix = { version = "1", features = ["process", "system"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { version = "1", features = ["rt", "net", "macros", "signal", "sync", "time", "io-util", "fs"] }
+unicode-width = "0.2.3"
+zbus = { version = "6.8.0", default-features = false, features = ["tokio"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Password hashing is unbearably slow without optimization.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
