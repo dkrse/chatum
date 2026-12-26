@@ -1,6 +1,6 @@
 use crate::identity::{PeerId, hex};
 use crate::ipc::{FileInfo, Message};
-use crate::text::size;
+use crate::text::{find_words, size};
 use anyhow::{Context, Result, anyhow, bail};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -68,6 +68,8 @@ pub struct Unread {
 }
 
 const VERSION: i64 = 7;
+/// How long to wait for another process that uses the database.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(5);
 /// A contact cannot fill the disk: further messages wait at the sender until some are read.
 const MAX_UNREAD: u32 = 10_000;
 
@@ -170,7 +172,7 @@ impl Store {
             return Ok(());
         }
         let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.busy_timeout(BUSY)?;
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if v > VERSION {
             bail!("the database is from a newer version of chatum");
@@ -184,7 +186,7 @@ impl Store {
             bail!("there is no history yet");
         }
         let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.busy_timeout(BUSY)?;
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if v != VERSION {
             bail!("the database is from another version of chatum; start the new chatumd first");
@@ -193,9 +195,10 @@ impl Store {
     }
 
     fn init(c: Connection) -> Result<Self> {
+        c.busy_timeout(BUSY)?;
         // FULL: acknowledge only what is really on disk.
         c.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
              PRAGMA cache_size=-512; PRAGMA secure_delete=ON;",
         )?;
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -875,6 +878,47 @@ impl Store {
             })
         })
         .collect()
+    }
+
+    /// The last `limit` messages with all these words, the newest first, with their contacts.
+    pub fn search(&self, words: &[String], limit: usize) -> Result<Vec<(String, Message)>> {
+        let sql = format!(
+            "SELECT {MESSAGE}, m.peer FROM messages m LEFT JOIN files f
+             ON f.peer=m.peer AND f.outgoing=m.outgoing AND f.mid=m.mid
+             WHERE m.seq<?1 ORDER BY m.seq DESC LIMIT 500"
+        );
+        let (mut found, mut before) = (vec![], i64::MAX);
+        loop {
+            // In parts: a long reading would keep the daemon from emptying its log.
+            let part: Vec<(String, Message)> = self
+                .db()
+                .prepare_cached(&sql)?
+                .query_map([before], |r| Ok((r.get(12)?, message(r)?)))?
+                .collect::<Result<_, _>>()?;
+            let Some((_, last)) = part.last() else {
+                return Ok(found);
+            };
+            before = last.seq;
+            for m in part {
+                if find_words(&m.1.text, words).is_some() {
+                    found.push(m);
+                    if found.len() == limit {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The number of the message that follows `n` messages after `seq`; None if there is none.
+    pub fn later(&self, peer: PeerId, seq: i64, n: usize) -> Result<Option<i64>> {
+        Ok(self
+            .db()
+            .prepare_cached(
+                "SELECT seq FROM messages WHERE peer=?1 AND seq>?2 ORDER BY seq LIMIT 1 OFFSET ?3",
+            )?
+            .query_row(params![peer.to_string(), seq, n as i64], |r| r.get(0))
+            .optional()?)
     }
 
     pub fn history(&self, peer: PeerId, limit: u32) -> Result<Vec<Message>> {

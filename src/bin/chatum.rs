@@ -7,7 +7,7 @@ use chatum::net::files::{MAX_SIZE, hash_file};
 use chatum::store::mail::mailbox_state;
 use chatum::store::requests::{request_kind, request_state};
 use chatum::store::{Store, file_state};
-use chatum::text::{clean, printable, size};
+use chatum::text::{clean, find_words, is_blank, printable, search_words, size, width, widths};
 use ratatui::crossterm::cursor::MoveTo;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -25,10 +25,12 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, BufWriter, IsTerminal, Write, stdout};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -51,6 +53,7 @@ const HELP: &str = "chatum - encrypted 1:1 chat
   chatum send <contact> <text>         send a message
   chatum cancel <contact> [all]        cancel the last (or every) waiting message
   chatum log <contact>                 show recent messages (does not mark them as read)
+  chatum search <word...>              find messages with all these words
   chatum sendfile <contact> <file>     offer a file
   chatum files                         show files and their numbers
   chatum accept <number>               receive an offered file
@@ -71,6 +74,8 @@ const KEYS: &str = "Ctrl+X       quit
 Enter        send; Ctrl+Enter or Alt+Enter starts a new line
 Tab, Up/Down another contact
 PgUp, PgDn   history, also with the mouse wheel
+Ctrl+End     back to the newest message
+Ctrl+F       search the messages of all contacts
 Ctrl+Z       cancel the last waiting message
 Ctrl+Y/N     accept or decline the shown request
 
@@ -250,20 +255,27 @@ fn offer_file(id: String, path: &str) -> Result<String> {
 /// Calls this when the terminal disappears. Reading events would never end then and take a whole
 /// processor, unless a signal ends the program first.
 fn on_hangup(f: impl FnOnce() + Send + 'static) {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         return;
     }
     std::thread::spawn(move || {
+        let wait = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
         loop {
-            // Nothing is asked for: only the end is reported.
+            // Nothing is asked for: only the end is reported. FreeBSD does not report it to somebody
+            // who already waits, so look from time to time.
             let mut fds = [PollFd::new(&stdin, PollFlags::empty())];
-            match poll(&mut fds, None) {
-                Err(rustix::io::Errno::INTR) => {}
-                Ok(_) if fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR) => {
-                    return f();
-                }
+            let r = poll(&mut fds, Some(&wait));
+            if fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR) || !stdin.is_terminal()
+            {
+                return f();
+            }
+            match r {
+                Ok(0) | Err(rustix::io::Errno::INTR) => {}
                 _ => return,
             }
         }
@@ -295,7 +307,10 @@ fn password(prompt: &str) -> Result<String> {
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     break Err(anyhow!("cancelled"));
                 }
-                KeyCode::Char(c) => s.push(c),
+                // As elsewhere in a terminal. Other control keys must not write letters nobody sees.
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => s.clear(),
+                KeyCode::Char('h') if k.modifiers.contains(KeyModifiers::CONTROL) => drop(s.pop()),
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => s.push(c),
                 KeyCode::Backspace => drop(s.pop()),
                 _ => {}
             },
@@ -497,6 +512,36 @@ fn export(file: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The most messages one search finds.
+const MAX_FOUND: usize = 100;
+
+/// Reads the database itself, so that a long history does not keep the daemon from its work.
+fn find_messages(db: &Path, query: &str) -> Result<Vec<(String, Message)>> {
+    let words = search_words(query);
+    if words.is_empty() {
+        bail!("there is nothing to search for");
+    }
+    Store::open_read_only(db)?.search(&words, MAX_FOUND)
+}
+
+fn search(query: &str) -> Result<()> {
+    let db = Paths::resolve()?.data.join("chatum.db");
+    let found = find_messages(&db, query)?;
+    let contacts = Store::open_read_only(&db)?.contacts()?;
+    for (id, m) in found.iter().rev() {
+        let name = contacts.iter().find(|c| c.id.to_string() == *id);
+        let name = name.map_or(id, |c| &c.name);
+        let way = if m.outgoing { "to" } else { "from" };
+        println!("{} {way} {name}: {}{}", m.time, cli_text(m), state(m));
+    }
+    match found.len() {
+        0 => println!("Nothing found."),
+        MAX_FOUND => println!("These are only the last {MAX_FOUND}. More words find less."),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
@@ -611,6 +656,7 @@ fn run() -> Result<()> {
                 text: text.join(" "),
             })?;
         }
+        ["search", words @ ..] if !words.is_empty() => search(&words.join(" "))?,
         ["log", name] => {
             let mut d = Daemon::connect()?;
             let id = d.find(name)?.id;
@@ -643,6 +689,20 @@ enum Input {
     Lost(String),
     /// A finished background job.
     Notice(String),
+    /// What was searched for, and the result.
+    Found(String, Result<Vec<(String, Message)>, String>),
+}
+
+/// Searching, shown instead of the messages. What is being written waits.
+#[derive(Default)]
+struct Search {
+    query: Vec<char>,
+    /// The last query asked for, and whether it is still running.
+    asked: Option<String>,
+    running: bool,
+    /// Contact IDs with messages, the newest first.
+    found: Vec<(String, Message)>,
+    chosen: usize,
 }
 
 /// How many messages are loaded at a time.
@@ -682,8 +742,23 @@ struct App {
     moved: bool,
     current: Option<String>,
     messages: Vec<Message>,
+    /// Older messages are shown: only those before this one. None: up to the newest.
+    until: Option<i64>,
+    /// The next refresh adds newer messages below the shown ones.
+    grow: bool,
+    /// A found message to show, and the words in it.
+    found: Option<(i64, Vec<String>)>,
+    search: Option<Search>,
+    /// For searching.
+    db: Option<PathBuf>,
     input: Vec<char>,
     cursor: usize,
+    /// What is being written to the other contacts, with the cursor. An empty ID: to nobody, for
+    /// example while a request is shown.
+    drafts: HashMap<String, (Vec<char>, usize)>,
+    /// The chat of the text being written has disappeared. The text stays in sight until it is
+    /// sent, also when the user looks for another contact, and drafts wait.
+    homeless: bool,
     /// How many lines the history is scrolled up from the end.
     scroll: usize,
     focused: bool,
@@ -723,6 +798,9 @@ struct App {
 }
 
 fn tui() -> Result<()> {
+    if !stdout().is_terminal() {
+        bail!("the chat needs a terminal; for scripts there are commands, see: chatum help");
+    }
     let Daemon { w, mut r } = Daemon::connect()?;
     let (tx, rx) = mpsc::channel();
     let tx2 = tx.clone();
@@ -739,7 +817,8 @@ fn tui() -> Result<()> {
     });
     let mut app = App::new(w);
     app.jobs = Some(tx2.clone());
-    let mut term = ratatui::init();
+    app.db = Some(Paths::resolve()?.data.join("chatum.db"));
+    let mut term = ratatui::try_init().context("the chat needs a terminal")?;
     // Otherwise the shell would get mouse events as text after a crash.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -797,8 +876,15 @@ impl App {
             moved: false,
             current: None,
             messages: vec![],
+            until: None,
+            grow: false,
+            found: None,
+            search: None,
+            db: None,
             input: vec![],
             cursor: 0,
+            drafts: HashMap::new(),
+            homeless: false,
             scroll: 0,
             focused: true,
             marked: 0,
@@ -832,7 +918,7 @@ impl App {
             term.draw(|f| self.draw(f))?;
             // Only what was really drawn counts as read.
             self.mark_read()?;
-            self.load_older()?;
+            self.load_more()?;
             if let Some(text) = self.copy.take() {
                 self.to_clipboard(text)?;
                 continue;
@@ -852,6 +938,7 @@ impl App {
                     Input::Daemon(r) => self.on_daemon(r)?,
                     Input::Lost(e) => bail!(e),
                     Input::Notice(s) => self.error = s,
+                    Input::Found(query, r) => self.on_found(query, r),
                 }
                 next = rx.try_recv().ok();
             }
@@ -902,6 +989,7 @@ impl App {
                 Input::Daemon(r) => self.on_daemon(r)?,
                 Input::Lost(e) => bail!(e),
                 Input::Notice(s) => self.error = s,
+                Input::Found(query, r) => self.on_found(query, r),
             }
         }
         // Not `term.clear`: it asks the terminal for the cursor position, and the thread that reads
@@ -915,7 +1003,8 @@ impl App {
         let Some(id) = &self.current else {
             return Ok(());
         };
-        if !self.focused || self.scroll > 0 || self.help.is_some() {
+        let hidden = self.help.is_some() || self.search.is_some() || self.until.is_some();
+        if !self.focused || self.scroll > 0 || hidden {
             return Ok(());
         }
         let last = self
@@ -947,7 +1036,9 @@ impl App {
             self.loading = true;
             // Keep what the user has scrolled through; back at the end forget old pages.
             let n = self.messages.len();
-            self.asked = if self.scroll == 0 && n > 4 * PAGE {
+            self.asked = if self.grow {
+                n + PAGE
+            } else if self.scroll == 0 && self.until.is_none() && n > 4 * PAGE {
                 PAGE
             } else {
                 n.max(PAGE)
@@ -957,7 +1048,7 @@ impl App {
                 &mut self.w,
                 &Request::History {
                     id: id.clone(),
-                    before: None,
+                    before: self.until,
                     limit,
                 },
             )?;
@@ -965,8 +1056,20 @@ impl App {
         Ok(())
     }
 
-    fn load_older(&mut self) -> Result<()> {
-        if self.loading || !self.more || !self.near_top {
+    /// Loads messages above or below the shown ones when the view comes close to them.
+    fn load_more(&mut self) -> Result<()> {
+        if self.loading {
+            return Ok(());
+        }
+        if self.until.is_some()
+            && self.scroll < usize::from(self.pane.height)
+            && let Some(last) = self.messages.last().map(|m| m.seq)
+        {
+            self.until = self.later(last, PAGE);
+            self.grow = true;
+            return self.load();
+        }
+        if !self.more || !self.near_top {
             return Ok(());
         }
         if let (Some(id), Some(first)) = (&self.current, self.messages.first()) {
@@ -981,9 +1084,27 @@ impl App {
         Ok(())
     }
 
+    /// See `Store::later`. On a problem None, which leads to the newest messages.
+    fn later(&self, seq: i64, n: usize) -> Option<i64> {
+        let id = self.current.as_ref()?.parse().ok()?;
+        let store = Store::open_read_only(self.db.as_ref()?).ok()?;
+        store.later(id, seq, n).ok()?
+    }
+
+    /// Leaves older messages.
+    fn show_newest(&mut self) -> Result<()> {
+        self.scroll = 0;
+        if self.until.take().is_some() {
+            self.messages.clear();
+            self.grow = false;
+            self.load()?;
+        }
+        Ok(())
+    }
+
     fn on_history(&mut self, before: Option<i64>, mut new: Vec<Message>) {
-        if before.is_some() {
-            if before == self.messages.first().map(|m| m.seq) {
+        if before != self.until {
+            if before.is_some() && before == self.messages.first().map(|m| m.seq) {
                 self.more = new.len() == PAGE;
                 new.append(&mut self.messages);
                 self.messages = new;
@@ -992,7 +1113,7 @@ impl App {
         }
         self.more = new.len() == self.asked;
         // Keep the view in place when something arrives while reading older messages.
-        if self.scroll > 0
+        if (std::mem::take(&mut self.grow) || self.scroll > 0)
             && let Some(last) = self.messages.last().map(|m| m.seq)
         {
             let added = new.iter().filter(|m| m.seq > last);
@@ -1001,6 +1122,97 @@ impl App {
                 .sum::<usize>();
         }
         self.messages = new;
+        if let Some((seq, words)) = self.found.take()
+            && let Some(text) = self.text_of(seq)
+            && let Some(r) = find_words(&text, &words)
+        {
+            self.marked_text = Some(((seq, r.start), (seq, r.end)));
+            self.follow = true;
+        }
+    }
+
+    fn start_search(&mut self, query: &str) {
+        self.search = Some(Search {
+            query: query.chars().collect(),
+            ..Default::default()
+        });
+        self.pressed = None;
+        if !query.is_empty() {
+            self.ask_search();
+        }
+    }
+
+    /// Searches in a thread: a long history takes a while.
+    fn ask_search(&mut self) {
+        let (Some(s), Some(db), Some(tx)) = (&mut self.search, &self.db, &self.jobs) else {
+            return;
+        };
+        let query: String = s.query.iter().collect();
+        s.asked = Some(query.clone());
+        s.running = true;
+        s.found.clear();
+        s.chosen = 0;
+        let (db, tx) = (db.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let r = find_messages(&db, &query).map_err(|e| format!("{e:#}"));
+            tx.send(Input::Found(query, r))
+        });
+    }
+
+    fn on_found(&mut self, query: String, r: Result<Vec<(String, Message)>, String>) {
+        // Not an answer that comes after the search was closed or changed.
+        let Some(s) = self.search.as_mut().filter(|s| s.asked == Some(query)) else {
+            return;
+        };
+        s.running = false;
+        match r {
+            Ok(found) => s.found = found,
+            Err(e) => {
+                s.asked = None;
+                self.error = e;
+            }
+        }
+    }
+
+    fn on_search_key(&mut self, k: KeyEvent) -> Result<()> {
+        let Some(s) = &mut self.search else {
+            return Ok(());
+        };
+        let last = s.found.len().saturating_sub(1);
+        match k.code {
+            KeyCode::Esc => self.search = None,
+            KeyCode::Up => s.chosen = s.chosen.saturating_sub(1),
+            KeyCode::Down => s.chosen = (s.chosen + 1).min(last),
+            KeyCode::PageUp => s.chosen = s.chosen.saturating_sub(5),
+            KeyCode::PageDown => s.chosen = (s.chosen + 5).min(last),
+            KeyCode::Backspace => drop(s.query.pop()),
+            KeyCode::Enter => {
+                let query: String = s.query.iter().collect();
+                if s.asked != Some(query) {
+                    self.ask_search();
+                } else if let Some((id, m)) = s.found.get(s.chosen) {
+                    let (id, seq) = (id.clone(), m.seq);
+                    self.open_found(&id, seq)?;
+                }
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => s.query.clear(),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => s.query.push(c),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Shows a found message among those around it.
+    fn open_found(&mut self, id: &str, seq: i64) -> Result<()> {
+        let Some(i) = self.contacts.iter().position(|c| c.id == id) else {
+            self.error = "This contact was removed. Use: chatum search".into();
+            return Ok(());
+        };
+        let query = self.search.take().and_then(|s| s.asked);
+        self.go(self.requests.len() + i)?;
+        self.until = self.later(seq, PAGE / 2);
+        self.found = Some((seq, search_words(&query.unwrap_or_default())));
+        self.load()
     }
 
     fn loaded(&mut self) -> Result<()> {
@@ -1027,7 +1239,10 @@ impl App {
                 };
                 if let Some(i) = index(&self.accepted) {
                     self.accepted = None;
+                    // What was written while the request was shown belongs to the new contact.
+                    self.homeless |= self.current.is_none();
                     self.select(self.requests.len() + i)?;
+                    self.homeless = false;
                 } else if self.request.is_none() && index(&self.current).is_none() {
                     let before = self.current.is_some();
                     self.select(0)?;
@@ -1057,14 +1272,24 @@ impl App {
                 }
                 self.loaded()?;
             }
-            Response::NotSent { text, error } => {
-                // In front of what has been written since.
-                let mut text: Vec<char> = text.chars().collect();
-                if !self.input.is_empty() {
-                    text.push('\n');
+            Response::NotSent { id, text, error } => {
+                let text = text.chars().collect();
+                // The user may be writing to somebody else already.
+                if self.current.as_ref() == Some(&id) && !self.homeless {
+                    put_before(&mut self.input, &mut self.cursor, text);
+                } else if self.contacts.iter().any(|c| c.id == id) {
+                    let (draft, cursor) = self.drafts.entry(id).or_default();
+                    put_before(draft, cursor, text);
+                } else {
+                    // The contact has just been removed: the text must stay in sight.
+                    if !self.homeless && !self.input.is_empty() {
+                        let id = self.current.clone().unwrap_or_default();
+                        let draft = (std::mem::take(&mut self.input), self.cursor);
+                        self.drafts.insert(id, draft);
+                    }
+                    put_before(&mut self.input, &mut self.cursor, text);
+                    (self.homeless, self.moved) = (true, true);
                 }
-                self.cursor += text.len();
-                self.input.splice(0..0, text);
                 self.error = format!("not sent: {error}");
             }
             Response::Error(e) => {
@@ -1079,6 +1304,19 @@ impl App {
 
     /// Shows a request or a contact, numbered as in the list on the left.
     fn select(&mut self, i: usize) -> Result<()> {
+        self.go(i)?;
+        self.load()
+    }
+
+    /// Like `select`, but does not load the messages yet.
+    fn go(&mut self, i: usize) -> Result<()> {
+        let exists = match (&self.current, self.request) {
+            (Some(id), _) => self.contacts.iter().any(|c| c.id == *id),
+            (_, Some(n)) => self.requests.iter().any(|r| r.seq == n),
+            _ => false,
+        };
+        let old = self.current.clone().unwrap_or_default();
+        self.homeless = (self.homeless || !exists) && !self.input.is_empty();
         self.moved = false;
         self.request = self.requests.get(i).map(|r| r.seq);
         self.since = Instant::now();
@@ -1086,7 +1324,22 @@ impl App {
             .checked_sub(self.requests.len())
             .and_then(|i| self.contacts.get(i))
             .map(|c| c.id.clone());
+        let new = self.current.clone().unwrap_or_default();
+        if !self.homeless {
+            let (mut text, mut cursor) = (std::mem::take(&mut self.input), self.cursor);
+            if !text.is_empty() {
+                // There is one already if it had to wait for a homeless text.
+                if let Some((earlier, _)) = self.drafts.remove(&old) {
+                    put_before(&mut text, &mut cursor, earlier);
+                }
+                self.drafts.insert(old, (text, cursor));
+            }
+            (self.input, self.cursor) = self.drafts.remove(&new).unwrap_or_default();
+        }
         self.messages.clear();
+        self.until = None;
+        self.grow = false;
+        self.found = None;
         self.more = false;
         self.scroll = 0;
         self.marked = 0;
@@ -1094,7 +1347,15 @@ impl App {
         self.marked_text = None;
         self.pressed = None;
         self.pick = None;
-        self.load()
+        Ok(())
+    }
+
+    /// The number of the shown request or contact in the list on the left.
+    fn shown(&self) -> usize {
+        let ids = self.requests.iter().map(|r| (Some(r.seq), None));
+        let mut ids = ids.chain(self.contacts.iter().map(|c| (None, Some(&c.id))));
+        let now = (self.request, self.current.as_ref());
+        ids.position(|x| x == now).unwrap_or(0)
     }
 
     fn step(&mut self, by: usize) -> Result<()> {
@@ -1102,11 +1363,7 @@ impl App {
         if n < 2 {
             return Ok(());
         }
-        let ids = self.requests.iter().map(|r| (Some(r.seq), None));
-        let mut ids = ids.chain(self.contacts.iter().map(|c| (None, Some(&c.id))));
-        let now = (self.request, self.current.as_ref());
-        let i = ids.position(|x| x == now).unwrap_or(0);
-        self.select((i + by) % n)
+        self.select((self.shown() + by) % n)
     }
 
     /// Answers the shown request.
@@ -1149,7 +1406,12 @@ impl App {
                 return Ok(false);
             }
             Event::Paste(s) => {
-                self.insert(&s);
+                match &mut self.search {
+                    Some(search) => search
+                        .query
+                        .extend(printable(&s.replace(['\r', '\n'], " ")).chars()),
+                    None => self.insert(&s),
+                }
                 return Ok(false);
             }
             Event::Mouse(m) => {
@@ -1176,12 +1438,21 @@ impl App {
             };
             return Ok(false);
         }
+        if self.search.is_some() {
+            self.on_search_key(k)?;
+            return Ok(false);
+        }
         if ctrl('c') {
             match self.marked() {
                 Some(text) => self.copy = Some(text),
                 None => self.error = "Nothing is selected. Ctrl+X quits, F1 shows help.".into(),
             }
             self.pick = None;
+            return Ok(false);
+        }
+        if ctrl('f') {
+            self.pick = None;
+            self.start_search("");
             return Ok(false);
         }
         if k.code == KeyCode::F(1) {
@@ -1223,6 +1494,7 @@ impl App {
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
             KeyCode::Home => self.cursor = self.input_rows()[self.cursor_row()].0,
+            KeyCode::End if k.modifiers.contains(KeyModifiers::CONTROL) => self.show_newest()?,
             KeyCode::End => self.cursor = self.row_end(self.cursor_row()),
             KeyCode::Backspace if self.cursor > 0 => {
                 self.cursor -= 1;
@@ -1287,14 +1559,14 @@ impl App {
         let Some(x) = x.checked_sub(self.pane.x + row.indent) else {
             return Some((row.at, row.at));
         };
-        let chars: Vec<char> = row.text.chars().collect();
+        let chars: Vec<(char, usize)> = widths(&row.text).collect();
         let mut right = 0;
-        for (i, c) in chars.iter().enumerate() {
-            right += c.width().unwrap_or(0);
+        for (i, (_, w)) in chars.iter().enumerate() {
+            right += w;
             if usize::from(x) < right {
-                // With the accents that belong to it.
+                // With everything that belongs to it, like accents.
                 let more = chars[i + 1..].iter();
-                let more = more.take_while(|c| c.width() == Some(0)).count();
+                let more = more.take_while(|(_, w)| *w == 0).count();
                 return Some((place(i), place(i + 1 + more)));
             }
         }
@@ -1303,6 +1575,16 @@ impl App {
 
     fn on_mouse(&mut self, m: MouseEvent) {
         if self.help.is_some() {
+            return;
+        }
+        if let Some(s) = &mut self.search {
+            match m.kind {
+                MouseEventKind::ScrollUp => s.chosen = s.chosen.saturating_sub(1),
+                MouseEventKind::ScrollDown => {
+                    s.chosen = (s.chosen + 1).min(s.found.len().saturating_sub(1));
+                }
+                _ => {}
+            }
             return;
         }
         let (x, y) = (m.column, m.row);
@@ -1416,13 +1698,13 @@ impl App {
     /// Start and end of every displayed row of the text being written.
     fn input_rows(&self) -> Vec<(usize, usize)> {
         let (mut rows, mut start, mut width) = (vec![], 0, 0);
-        for (i, c) in self.input.iter().enumerate() {
-            if *c == '\n' {
+        let text: String = self.input.iter().collect();
+        for (i, (c, w)) in widths(&text).enumerate() {
+            if c == '\n' {
                 rows.push((start, i));
                 (start, width) = (i + 1, 0);
                 continue;
             }
-            let w = c.width().unwrap_or(0);
             if width + w > self.input_width {
                 rows.push((start, i));
                 (start, width) = (i, 0);
@@ -1486,18 +1768,34 @@ impl App {
         Ok(true)
     }
 
+    /// The text was used.
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        if std::mem::take(&mut self.homeless) {
+            let id = self.current.clone().unwrap_or_default();
+            (self.input, self.cursor) = self.drafts.remove(&id).unwrap_or_default();
+        }
+    }
+
     fn submit(&mut self) -> Result<()> {
         let text: String = self.input.iter().collect();
         if text.trim() == "/help" {
             self.help = Some(0);
-            self.input.clear();
-            self.cursor = 0;
+            self.clear_input();
+            return Ok(());
+        }
+        let first = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+        if let ("/search", query) = first {
+            let query = query.trim().to_string();
+            self.clear_input();
+            self.start_search(&query);
             return Ok(());
         }
         let Some(id) = self.current.clone() else {
             return Ok(());
         };
-        if text.trim().is_empty() {
+        if is_blank(&clean(&text)) {
             return Ok(());
         }
         if std::mem::take(&mut self.moved) {
@@ -1507,8 +1805,7 @@ impl App {
             return Ok(());
         }
         if self.command(&text, id.clone())? {
-            self.input.clear();
-            self.cursor = 0;
+            self.clear_input();
             return Ok(());
         }
         if text.len() > chatum::ipc::MAX_TEXT {
@@ -1516,10 +1813,8 @@ impl App {
             return Ok(());
         }
         send(&mut self.w, &Request::Send { id, text })?;
-        self.input.clear();
-        self.cursor = 0;
-        self.scroll = 0;
-        Ok(())
+        self.clear_input();
+        self.show_newest()
     }
 
     fn draw(&mut self, f: &mut Frame) {
@@ -1527,7 +1822,10 @@ impl App {
         self.input_width = (f.area().width as usize).saturating_sub(3).max(2);
         let rows = self.input_rows();
         let most = (f.area().height as usize / 3).clamp(1, 8);
-        let height = rows.len().min(most);
+        let height = match self.search {
+            Some(_) => 1,
+            None => rows.len().min(most),
+        };
         let [top, bottom] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(height as u16 + 2)])
                 .areas(f.area());
@@ -1538,8 +1836,12 @@ impl App {
             .contacts
             .iter()
             .find(|c| Some(&c.id) == self.current.as_ref());
+        let block = Block::bordered().title(" Contacts ");
+        let inner = block.inner(left);
+        let room = usize::from(inner.width).saturating_sub(2);
         let asking = self.requests.iter().map(|r| {
-            let l = Line::from(vec!["? ".yellow().bold(), printable(&r.name).yellow()]);
+            let name = shorten(&printable(&r.name), room);
+            let l = Line::from(vec!["? ".yellow().bold(), name.yellow()]);
             if Some(r.seq) == self.request {
                 l.reversed()
             } else {
@@ -1553,10 +1855,19 @@ impl App {
                 } else {
                     "○ ".dark_gray()
                 };
-                let mut l = Line::from(vec![dot, c.name.clone().into()]);
-                if c.unread > 0 {
-                    l.push_span(format!(" ({})", c.unread).yellow().bold());
-                }
+                let unread = match c.unread {
+                    0 => String::new(),
+                    n => format!(" ({n})"),
+                };
+                let shown = Some(&c.id) == self.current.as_ref();
+                // Something is being written to them.
+                let draft = match self.drafts.contains_key(&c.id) && (!shown || self.homeless) {
+                    true => " \u{270e}",
+                    false => "",
+                };
+                let name = shorten(&c.name, room.saturating_sub(unread.len() + width(draft)));
+                let unread = unread.yellow().bold();
+                let l = Line::from(vec![dot, name.into(), draft.cyan(), unread]);
                 if Some(&c.id) == self.current.as_ref() {
                     l.reversed()
                 } else {
@@ -1564,13 +1875,33 @@ impl App {
                 }
             }))
             .collect();
+        // The shown one is always visible; below the list stands what does not fit.
+        let h = usize::from(inner.height);
+        let first = (self.shown() + 1).saturating_sub(h).min(list.len());
+        let end = (first + h).min(list.len());
+        let hidden = |i: usize| i < first || i >= end;
+        let contacts = (self.requests.len()..).zip(&self.contacts);
+        let unread = contacts.filter(|(i, c)| hidden(*i) && c.unread > 0).count();
+        let more = match (list.len() + first - end, unread) {
+            (0, _) => String::new(),
+            (n, 0) => format!(" {n} more "),
+            (n, u) => format!(" {n} more, {u} unread "),
+        };
+        let list: Vec<Line> = list.into_iter().take(end).skip(first).collect();
         f.render_widget(
-            Paragraph::new(list).block(Block::bordered().title(" Contacts ")),
+            Paragraph::new(list).block(block.title_bottom(more.yellow())),
             left,
         );
 
+        if self.search.is_some() {
+            self.draw_search(f, right, bottom);
+            return;
+        }
         let request = self.requests.iter().find(|r| Some(r.seq) == self.request);
         let title = match (current, request) {
+            (Some(c), _) if self.until.is_some() => {
+                format!(" {} · older messages, Ctrl+End: newest ", c.name)
+            }
             (Some(c), _) => format!(" {} · {} ", c.name, status(c)),
             (_, Some(_)) => " Request ".into(),
             _ => " chatum ".into(),
@@ -1659,8 +1990,8 @@ impl App {
             .take(height)
             .map(|(a, b)| self.input[*a..*b].iter().collect::<String>().into())
             .collect();
-        let before = &self.input[rows[row].0..self.cursor];
-        let x = before.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+        let before: String = self.input[rows[row].0..self.cursor].iter().collect();
+        let x = chatum::text::width(&before);
         f.render_widget(Paragraph::new(text).block(block), bottom);
         let at = Position::new(area.x + x as u16, area.y + (row - first) as u16);
         // Not in a window too small for the text.
@@ -1679,6 +2010,107 @@ impl App {
     }
 }
 
+impl App {
+    fn draw_search(&mut self, f: &mut Frame, right: Rect, bottom: Rect) {
+        self.pane = Rect::default();
+        self.rows.clear();
+        let Some(s) = &self.search else { return };
+        let words = search_words(s.asked.as_deref().unwrap_or_default());
+        let count = match s.found.len() {
+            0 => String::new(),
+            MAX_FOUND => format!("· the last {MAX_FOUND} "),
+            n => format!("· {n} "),
+        };
+        let block = Block::bordered().title(format!(" Search {count}"));
+        let inner = block.inner(right);
+        let (w, h) = (usize::from(inner.width), usize::from(inner.height));
+        let mut lines: Vec<Line> = vec![];
+        // Two rows for each, and the chosen one always visible.
+        let fits = (h / 2).max(1);
+        let first = (s.chosen + 1).saturating_sub(fits);
+        for (i, (id, m)) in s.found.iter().enumerate().skip(first).take(fits) {
+            let contact = self.contacts.iter().find(|c| c.id == *id);
+            let name = contact.map_or(&id[..id.len().min(8)], |c| &c.name);
+            let who = match m.outgoing {
+                true => format!("me \u{2192} {name}"),
+                false => name.to_string(),
+            };
+            let color = if m.outgoing {
+                Color::Cyan
+            } else {
+                Color::Green
+            };
+            let head = Line::from(vec![
+                format!("{} ", m.time).dark_gray(),
+                ratatui::text::Span::styled(who, Style::new().fg(color).bold()),
+            ]);
+            lines.push(if i == s.chosen { head.reversed() } else { head });
+            lines.push(snippet(&clean(&m.text), &words, w.saturating_sub(2)));
+        }
+        if s.found.is_empty() {
+            lines.push(match (s.running, &s.asked) {
+                (true, _) => "Searching...".into(),
+                (_, Some(_)) => "Nothing found.".into(),
+                _ => "Write one or more words and press Enter.".into(),
+            });
+            lines.push("Case and accents do not matter.".dark_gray().into());
+        }
+        f.render_widget(Paragraph::new(lines).block(block), right);
+
+        let hint = match self.error.is_empty() {
+            true => " Search · Enter search or open · Up/Down choose · Esc back ".into(),
+            false => format!(" {} ", clean(&self.error)),
+        };
+        let block = Block::bordered().title(hint);
+        let area = block.inner(bottom);
+        // Of a long query show the end.
+        let query: String = s.query.iter().collect();
+        let mut from = width(&query).saturating_sub(usize::from(area.width).saturating_sub(1));
+        let shown = widths(&query).skip_while(|(_, w)| {
+            let skip = from > 0 || *w == 0;
+            from = from.saturating_sub(*w);
+            skip
+        });
+        let shown: String = shown.map(|(c, _)| c).collect();
+        let at = Position::new(area.x + width(&shown) as u16, area.y);
+        f.render_widget(Paragraph::new(shown).block(block), bottom);
+        if area.contains(at) {
+            f.set_cursor_position(at);
+        }
+    }
+}
+
+/// One row of a found message with the first word highlighted.
+fn snippet(text: &str, words: &[String], room: usize) -> Line<'static> {
+    let text = text.replace('\n', " ");
+    let found = find_words(&text, words).unwrap_or(0..0);
+    // From the beginning if the word is visible then, otherwise from a bit before it.
+    let head: String = text.chars().take(found.end).collect();
+    let start = match width(&head) < room {
+        true => 0,
+        false => found.start.saturating_sub(room / 3).max(1),
+    };
+    let mut part: String = text.chars().skip(start).collect();
+    let mut at = start;
+    if start > 0 {
+        part.insert(0, '\u{2026}');
+        at -= 1;
+    }
+    let marked = Some(((0, found.start), (0, found.end)));
+    marked_line(&shorten(&part, room), (0, at), marked, 2)
+}
+
+/// Puts a text in front of what has been written since.
+fn put_before(input: &mut Vec<char>, cursor: &mut usize, mut text: Vec<char>) {
+    if input.is_empty() {
+        *cursor = 0;
+    } else {
+        text.push('\n');
+    }
+    *cursor += text.len();
+    input.splice(0..0, text);
+}
+
 fn request_text(r: &RequestInfo, contacts: &[ContactInfo]) -> String {
     let mut text = format!("{} {}.\n\nID: {}\n", printable(&r.name), wants(r), r.id);
     if r.kind == request_kind::MAILBOX {
@@ -1695,6 +2127,19 @@ fn request_text(r: &RequestInfo, contacts: &[ContactInfo]) -> String {
     }
     text += "\nCtrl+Y  accept\nCtrl+N  decline\nTab     decide later";
     text
+}
+
+/// The text cut to a number of columns.
+fn shorten(text: &str, room: usize) -> String {
+    if width(text) <= room {
+        return text.into();
+    }
+    let mut used = 0;
+    let fits = widths(text).take_while(|(_, w)| {
+        used += w;
+        used < room
+    });
+    fits.map(|(c, _)| c).chain(['\u{2026}']).collect()
 }
 
 /// A row of text with its marked part highlighted.
@@ -1832,10 +2277,11 @@ fn text_lines(m: &Message, width: usize) -> Vec<(String, &'static str)> {
 fn dropped_path(arg: &str) -> String {
     let s = arg.trim();
     let quoted = |q| s.len() > 1 && s.starts_with(q) && s.ends_with(q);
-    let s = if quoted('\'') || quoted('"') {
-        &s[1..s.len() - 1]
-    } else {
-        s
+    // An apostrophe in the name ends the quotes, stands alone and starts them again.
+    let s = match s {
+        _ if quoted('\'') => &s[1..s.len() - 1].replace(r"'\''", "'"),
+        _ if quoted('"') => &s[1..s.len() - 1],
+        _ => s,
     };
     match (s.strip_prefix("~/"), std::env::var("HOME")) {
         (Some(rest), Ok(home)) => format!("{home}/{rest}"),
@@ -1850,8 +2296,7 @@ fn wrap(text: &str, width: usize) -> Vec<(String, &'static str)> {
     let mut out = vec![];
     for para in text.split('\n') {
         let (mut line, mut w) = (String::new(), 0);
-        for c in para.chars() {
-            let cw = c.width().unwrap_or(0);
+        for (c, cw) in widths(para) {
             if w + cw > width {
                 if c == ' ' {
                     out.push((std::mem::take(&mut line), " "));
@@ -1867,7 +2312,7 @@ fn wrap(text: &str, width: usize) -> Vec<(String, &'static str)> {
                     None => (String::new(), ""),
                 };
                 out.push((std::mem::replace(&mut line, rest), end));
-                w = line.chars().map(|c| c.width().unwrap_or(0)).sum();
+                w = chatum::text::width(&line);
                 // A wide character may not fit even after the moved word.
                 if w + cw > width {
                     out.push((std::mem::take(&mut line), ""));
@@ -1885,6 +2330,7 @@ fn wrap(text: &str, width: usize) -> Vec<(String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     fn wrap(text: &str, width: usize) -> Vec<String> {
         let lines = super::wrap(text, width);
@@ -1967,6 +2413,8 @@ mod tests {
         largest: usize,
         /// Messages sent to the client in all replies.
         served: usize,
+        /// Answers with this history instead of an invented one.
+        store: Option<Store>,
     }
 
     impl Fake {
@@ -1981,6 +2429,7 @@ mod tests {
                 total,
                 largest: 0,
                 served: 0,
+                store: None,
             };
             let contact = ContactInfo {
                 id: "id".into(),
@@ -1999,12 +2448,23 @@ mod tests {
         fn settle(&mut self) {
             for _ in 0..100 {
                 self.term.draw(|f| self.app.draw(f)).unwrap();
-                self.app.load_older().unwrap();
+                self.app.load_more().unwrap();
                 let mut l = String::new();
                 if self.requests.read_line(&mut l).is_err() {
                     return;
                 }
                 if let Request::History { id, before, limit } = serde_json::from_str(&l).unwrap() {
+                    if let Some(store) = &self.store {
+                        let peer = id.parse().unwrap();
+                        let messages = store.history_before(peer, before, limit).unwrap();
+                        let r = Response::History {
+                            id,
+                            before,
+                            messages,
+                        };
+                        self.app.on_daemon(r).unwrap();
+                        continue;
+                    }
                     let end = before.unwrap_or(self.total);
                     let messages: Vec<_> = ((end - i64::from(limit)).max(0)..end)
                         .map(|seq| Message {
@@ -2208,6 +2668,9 @@ mod tests {
 
     #[test]
     fn dropped_paths() {
+        // As terminals quote an apostrophe.
+        assert_eq!(dropped_path(r"'/a/it'\''s.txt' "), "/a/it's.txt");
+        assert_eq!(dropped_path(r"'/a/'\'''"), "/a/'");
         for (arg, path) in [
             (" /a b.txt ", "/a b.txt"),
             ("'/a b.txt'", "/a b.txt"),
@@ -2656,7 +3119,7 @@ mod tests {
             "word",
             "\u{1f468}\u{200d}\u{1f469}",
         ];
-        const KEYS: [KeyCode; 18] = [
+        const KEYS: [KeyCode; 20] = [
             KeyCode::Up,
             KeyCode::Down,
             KeyCode::Left,
@@ -2675,6 +3138,8 @@ mod tests {
             KeyCode::F(3),
             KeyCode::Char('v'),
             KeyCode::Char('c'),
+            KeyCode::Char('f'),
+            KeyCode::Backspace,
         ];
         let mut f = chat(&[]);
         for step in 0..6000 {
@@ -2748,7 +3213,7 @@ mod tests {
                 }
                 _ => {
                     let m = [KeyModifiers::NONE, KeyModifiers::CONTROL][(random(5) == 0) as usize];
-                    let e = KeyEvent::new(KEYS[random(18) as usize], m);
+                    let e = KeyEvent::new(KEYS[random(KEYS.len() as u64) as usize], m);
                     f.app.on_event(Event::Key(e)).unwrap();
                 }
             }
@@ -2756,7 +3221,7 @@ mod tests {
             if random(4) > 0 {
                 redraw(&mut f);
                 f.app.mark_read().unwrap();
-                f.app.load_older().unwrap();
+                f.app.load_more().unwrap();
             }
             for t in [f.app.copy.take(), f.app.alone.take()]
                 .into_iter()
@@ -2838,6 +3303,7 @@ mod tests {
         f.app.insert("second");
         press(&mut f, KeyCode::Left, KeyModifiers::NONE);
         let r = Response::NotSent {
+            id: "id".into(),
             text: "first".into(),
             error: "disk full".into(),
         };
@@ -2845,5 +3311,602 @@ mod tests {
         f.app.insert("|");
         assert_eq!(f.app.input.iter().collect::<String>(), "first\nsecon|d");
         assert!(f.app.error.contains("disk full"));
+    }
+
+    /// The left window, row by row.
+    fn left(f: &Fake) -> Vec<String> {
+        let b = f.term.backend().buffer();
+        let row = |y| (0..24).map(|x| b[(x, y)].symbol()).collect();
+        (0..b.area.height).map(row).collect()
+    }
+
+    #[test]
+    fn long_contact_list_shows_the_current_one() {
+        let mut f = Fake::new(0);
+        let all = (0..60).map(|i| ContactInfo {
+            name: format!("name{i:02}"),
+            unread: u32::from(i == 59),
+            ..contact(&format!("id{i}"))
+        });
+        f.app.on_daemon(Response::Contacts(all.collect())).unwrap();
+        f.settle();
+        for i in 0..60 {
+            let name = format!("name{i:02}");
+            assert!(left(&f).concat().contains(&name), "{name} is not visible");
+            f.key(KeyCode::Tab);
+        }
+        assert!(left(&f).concat().contains("name00"), "back at the start");
+        let end = left(&f).join("\n");
+        assert!(end.contains("more, 1 unread"), "{end}");
+    }
+
+    #[test]
+    fn long_names_do_not_hide_unread_messages() {
+        for name in [
+            "krse@a-computer-with-a-long-name",
+            &"\u{4e2d}".repeat(40),
+            "short",
+        ] {
+            for unread in [0, 3, 10_000] {
+                let mut f = Fake::new(0);
+                let c = ContactInfo {
+                    name: name.into(),
+                    unread,
+                    ..contact("id")
+                };
+                f.app.on_daemon(Response::Contacts(vec![c])).unwrap();
+                f.settle();
+                let row = &left(&f)[1];
+                assert_eq!(row.contains(&format!("({unread})")), unread > 0, "{row}");
+                assert_eq!(row.contains('\u{2026}'), name != "short", "{row}");
+            }
+        }
+    }
+
+    /// Characters that take another width together than alone.
+    #[test]
+    fn emoji_are_not_cut_off() {
+        for cluster in [
+            "\u{2764}\u{fe0f}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "e\u{301}",
+        ] {
+            let mut f = chat(&[&cluster.repeat(100)]);
+            assert_eq!(f.screen().matches(cluster).count(), 100, "{cluster}");
+            f.app.messages.clear();
+            f.app.insert(&cluster.repeat(5));
+            redraw(&mut f);
+            let x = f.term.get_cursor_position().unwrap().x;
+            let end = 1 + cluster.width() * 5;
+            assert_eq!(usize::from(x), end, "the cursor is after {cluster}");
+            f.app.insert(&cluster.repeat(95));
+            redraw(&mut f);
+            assert_eq!(f.screen().matches(cluster).count(), 100, "{cluster}");
+        }
+        // Selecting ends where the mouse is.
+        let text = format!("{}abc", "\u{2764}\u{fe0f}".repeat(3));
+        let mut f = chat(&[&text]);
+        let (x, y) = (f.app.pane.x + 2, f.app.pane.y + 1);
+        let copied = drag(&mut f, (x + 6, y), (x + 8, y));
+        assert_eq!(copied.as_deref(), Some("abc"));
+        let copied = drag(&mut f, (x + 2, y), (x + 3, y));
+        assert_eq!(copied.as_deref(), Some("\u{2764}\u{fe0f}"));
+    }
+
+    fn written(f: &Fake) -> String {
+        f.app.input.iter().collect()
+    }
+
+    #[test]
+    fn every_contact_has_its_own_draft() {
+        let mut f = Fake::new(0);
+        let three = || ["a", "b", "c"].map(contact).to_vec();
+        f.app.on_daemon(Response::Contacts(three())).unwrap();
+        f.app.select(0).unwrap();
+        f.app.insert("for a");
+        f.key(KeyCode::Left);
+        f.key(KeyCode::Tab);
+        assert_eq!(written(&f), "");
+        assert!(left(&f)[1].contains('\u{270e}'), "a is marked");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!sent_requests(&mut f).contains("Send"));
+        f.app.insert("for b");
+        f.key(KeyCode::Tab);
+        f.key(KeyCode::Tab);
+        assert_eq!((written(&f).as_str(), f.app.cursor), ("for a", 4));
+        assert!(!left(&f)[1].contains('\u{270e}'), "a is shown");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent(&mut f), ["for a"]);
+        // Once sent it does not come back, and the others stay.
+        f.key(KeyCode::Tab);
+        assert_eq!(written(&f), "for b");
+        f.key(KeyCode::BackTab);
+        assert_eq!(written(&f), "");
+        // A request has none of them, but what is written there is kept as well.
+        let waiting = vec![request(5, request_kind::CONTACT)];
+        f.app.on_daemon(Response::Requests(waiting)).unwrap();
+        f.app.select(2).unwrap();
+        assert_eq!(written(&f), "for b");
+        f.app.select(0).unwrap();
+        assert_eq!(written(&f), "");
+        f.app.insert("hello new");
+        f.app.select(1).unwrap();
+        assert_eq!(written(&f), "");
+        f.app.select(0).unwrap();
+        assert_eq!(written(&f), "hello new");
+        // After accepting it goes to the new contact.
+        f.app.since -= Duration::from_secs(1);
+        f.app.answer(true).unwrap();
+        let id = f.app.accepted.clone().unwrap();
+        let mut four = three();
+        four.push(contact(&id));
+        f.app.on_daemon(Response::Contacts(four)).unwrap();
+        assert_eq!(f.app.current, Some(id));
+        assert_eq!(written(&f), "hello new");
+        assert!(!f.app.moved, "no second Enter is needed");
+    }
+
+    /// A text without its chat meets a draft: nothing is lost.
+    #[test]
+    fn homeless_text_does_not_replace_a_draft() {
+        let mut f = Fake::new(0);
+        let both = ["a", "b"].map(contact).to_vec();
+        f.app.on_daemon(Response::Contacts(both)).unwrap();
+        f.app.select(1).unwrap();
+        f.app.insert("draft for b");
+        f.app.select(0).unwrap();
+        f.app.insert("text for a");
+        f.app
+            .on_daemon(Response::Contacts(vec![contact("b")]))
+            .unwrap();
+        assert_eq!(written(&f), "text for a");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!sent_requests(&mut f).contains("Send"), "asks first");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent(&mut f), ["text for a"]);
+        assert_eq!(written(&f), "draft for b");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent(&mut f), ["draft for b"]);
+    }
+
+    #[test]
+    fn unsent_text_returns_to_its_contact() {
+        let mut f = Fake::new(0);
+        let both = ["a", "b"].map(contact).to_vec();
+        f.app.on_daemon(Response::Contacts(both)).unwrap();
+        f.app.select(1).unwrap();
+        f.app.insert("for b");
+        let r = Response::NotSent {
+            id: "a".into(),
+            text: "lost".into(),
+            error: "disk full".into(),
+        };
+        f.app.on_daemon(r).unwrap();
+        assert_eq!(written(&f), "for b");
+        f.app.select(0).unwrap();
+        assert_eq!((written(&f).as_str(), f.app.cursor), ("lost", 4));
+    }
+
+    /// A chat with a real database: 1000 messages "m0." to "m999." and a needle in message 300.
+    fn with_history(name: &str) -> (Fake, PathBuf, mpsc::Receiver<Input>) {
+        let dir = std::env::temp_dir().join(format!("chatum-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("chatum.db");
+        let store = Store::open(&db).unwrap();
+        let (peer, other) = (PeerId([1; 32]), PeerId([2; 32]));
+        store.put_contact(peer, "Jana", &[]).unwrap();
+        store.put_contact(other, "Peter", &[]).unwrap();
+        for i in 0..1000 {
+            let text = match i {
+                300 => "m300. tu je \u{10e}ALEK\u{dd} cie\u{13e}".to_string(),
+                _ => format!("m{i}."),
+            };
+            store.receive(peer, &format!("{i:032x}"), i, &text).unwrap();
+            if i % 7 == 0 {
+                store.queue(other, "something else").unwrap();
+            }
+        }
+        let mut f = Fake::new(0);
+        let (tx, rx) = mpsc::channel();
+        f.store = Some(store);
+        f.app.jobs = Some(tx);
+        f.app.db = Some(db);
+        let both = [peer, other].map(|p| ContactInfo {
+            name: if p == peer { "Jana" } else { "Peter" }.into(),
+            ..contact(&p.to_string())
+        });
+        f.app.on_daemon(Response::Contacts(both.to_vec())).unwrap();
+        f.app.select(1).unwrap();
+        f.settle();
+        (f, dir, rx)
+    }
+
+    fn answer_search(f: &mut Fake, rx: &mpsc::Receiver<Input>) {
+        let Ok(Input::Found(q, r)) = rx.recv_timeout(Duration::from_secs(20)) else {
+            panic!("no result");
+        };
+        f.app.on_found(q, r);
+        f.settle();
+    }
+
+    #[test]
+    fn searching_and_reading_around() {
+        let (mut f, dir, rx) = with_history("search");
+        f.app.insert("draft");
+        press(&mut f, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        f.settle();
+        assert!(f.screen().contains("press Enter"));
+        f.app
+            .on_event(Event::Paste("ciel\r\n dalek".into()))
+            .unwrap();
+        f.key(KeyCode::Char('y'));
+        f.key(KeyCode::Enter);
+        answer_search(&mut f, &rx);
+        assert!(
+            f.screen().contains("\u{10e}ALEK\u{dd} cie\u{13e}"),
+            "{}",
+            f.screen()
+        );
+        assert_eq!(f.app.search.as_ref().unwrap().found.len(), 1);
+        // The message is shown with its neighbours and the word is marked.
+        f.key(KeyCode::Enter);
+        assert!(f.app.search.is_none());
+        let s = f.screen();
+        for i in [300, 301, 302] {
+            assert!(s.contains(&format!("m{i}.")), "m{i} in {s}");
+        }
+        assert!(s.contains("Jana \u{b7} older messages"));
+        assert_eq!(f.app.marked().as_deref(), Some("cie\u{13e}"));
+        // Nothing hidden below counts as read.
+        let scroll = std::mem::take(&mut f.app.scroll);
+        f.app.mark_read().unwrap();
+        assert_eq!(f.app.marked, 0);
+        f.app.scroll = scroll;
+        // Down to the newest and up to the oldest without a gap.
+        for (key, to) in [(KeyCode::PageDown, 999), (KeyCode::PageUp, 0)] {
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..400 {
+                let s = f.screen();
+                seen.extend((0..1000).filter(|i| s.contains(&format!("m{i}."))));
+                f.key(key);
+            }
+            assert!(seen.contains(&to), "{key:?}");
+            let expected = if to == 0 { 0..1000 } else { 300..1000 };
+            let missing: Vec<_> = expected.filter(|i| !seen.contains(i)).collect();
+            assert!(missing.is_empty(), "{key:?}: {missing:?}");
+            assert_eq!(f.app.until, None);
+        }
+        // The draft for the other contact has waited.
+        f.key(KeyCode::Tab);
+        assert_eq!(written(&f), "draft");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn leaving_a_found_message() {
+        let (mut f, dir, rx) = with_history("leave");
+        let open = |f: &mut Fake| {
+            f.app.insert("/search m300");
+            press(f, KeyCode::Enter, KeyModifiers::NONE);
+            answer_search(f, &rx);
+            f.key(KeyCode::Enter);
+            assert!(f.app.until.is_some() && f.screen().contains("m300."));
+        };
+        open(&mut f);
+        press(&mut f, KeyCode::End, KeyModifiers::CONTROL);
+        f.settle();
+        assert!(f.app.until.is_none() && f.screen().contains("m999."));
+        // Sending goes to the end as well.
+        open(&mut f);
+        f.app.insert("answer");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        f.settle();
+        assert!(f.screen().contains("m999."));
+        // A new message does not move the view.
+        open(&mut f);
+        let before = f.screen();
+        let store = f.store.as_ref().unwrap();
+        store
+            .receive(PeerId([1; 32]), &"f".repeat(32), 5, "new")
+            .unwrap();
+        f.app.on_daemon(Response::Changed).unwrap();
+        f.settle();
+        assert_eq!(f.screen(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_problems() {
+        let (mut f, dir, rx) = with_history("problems");
+        let ask = |f: &mut Fake, q: &str| {
+            f.app.start_search(q);
+            answer_search(f, &rx);
+        };
+        ask(&mut f, "not there");
+        assert!(f.screen().contains("Nothing found."));
+        ask(&mut f, "m9");
+        assert!(f.screen().contains("the last 100"));
+        for _ in 0..200 {
+            f.key(KeyCode::Down);
+        }
+        assert!(f.screen().contains("m900."), "the last one is visible");
+        // An answer to a closed search is ignored.
+        f.app.start_search("m5");
+        f.key(KeyCode::Esc);
+        answer_search(&mut f, &rx);
+        assert!(f.app.search.is_none());
+        // Only spaces, a removed contact, small windows and long queries.
+        ask(&mut f, " ");
+        assert!(
+            f.screen().contains("nothing to search for"),
+            "{}",
+            f.screen()
+        );
+        ask(&mut f, "m300");
+        f.app.contacts.clear();
+        f.key(KeyCode::Enter);
+        assert!(f.app.error.contains("removed"));
+        for (w, h) in [(30, 8), (5, 4), (1, 1), (80, 24)] {
+            f.term.backend_mut().resize(w, h);
+            f.term.resize(Rect::new(0, 0, w, h)).unwrap();
+            for c in ["x", "\u{4e2d}", "\u{2764}\u{fe0f}"] {
+                f.app.on_event(Event::Paste(c.repeat(60))).unwrap();
+                redraw(&mut f);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snippets_show_the_word() {
+        let text = |l: Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.clone())
+                .collect::<String>()
+        };
+        let words = search_words("needle");
+        for before in [0, 5, 30, 200] {
+            for after in [0, 5, 200] {
+                let t = format!("{}Needle{}", "a ".repeat(before), " b".repeat(after));
+                for room in [20, 50] {
+                    let l = snippet(&t, &words, room);
+                    let shown = text(l.clone());
+                    assert!(shown.contains("Needle"), "{shown}");
+                    assert!(width(&shown) <= room + 2, "{shown}");
+                    assert_eq!(l.spans[2].content, "Needle", "it is marked");
+                }
+            }
+        }
+    }
+
+    /// While a request is shown there is no current contact.
+    #[test]
+    fn unsent_text_does_not_go_to_a_request() {
+        let mut f = Fake::new(0);
+        let waiting = vec![request(5, request_kind::CONTACT)];
+        f.app.on_daemon(Response::Requests(waiting)).unwrap();
+        f.app.select(0).unwrap();
+        let r = Response::NotSent {
+            id: "id".into(),
+            text: "lost".into(),
+            error: "disk full".into(),
+        };
+        f.app.on_daemon(r).unwrap();
+        assert_eq!(written(&f), "");
+        f.app.select(1).unwrap();
+        assert_eq!(written(&f), "lost");
+    }
+
+    /// The contact was removed in the moment when the user sent something.
+    #[test]
+    fn unsent_text_of_a_removed_contact_is_not_lost() {
+        let mut f = Fake::new(0);
+        let both = ["a", "b"].map(contact).to_vec();
+        f.app.on_daemon(Response::Contacts(both)).unwrap();
+        f.app.select(1).unwrap();
+        f.app.insert("for b");
+        f.app.select(0).unwrap();
+        f.app
+            .on_daemon(Response::Contacts(vec![contact("b")]))
+            .unwrap();
+        assert_eq!(written(&f), "for b");
+        let r = Response::NotSent {
+            id: "a".into(),
+            text: "for a".into(),
+            error: "unknown contact".into(),
+        };
+        f.app.on_daemon(r).unwrap();
+        assert_eq!(written(&f), "for a");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!sent_requests(&mut f).contains("Send"), "asks first");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent(&mut f), ["for a"]);
+        assert_eq!(written(&f), "for b", "the draft has waited");
+    }
+
+    /// Xorshift; the seed is shown when something fails.
+    fn dice(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |n| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        }
+    }
+
+    /// Whatever happens to contacts and requests, a text neither disappears nor doubles, and it goes
+    /// to somebody else only after a warning or if the user went there with it.
+    #[test]
+    fn random_changes_do_not_lose_texts() {
+        for seed in 1..=300 {
+            let mut random = dice(seed);
+            let mut f = Fake::new(0);
+            let mut present = vec!["a", "b"];
+            let mut asking: Vec<i64> = vec![];
+            let show = |f: &mut Fake, present: &[&str]| {
+                let all = present.iter().map(|c| contact(c)).collect();
+                f.app.on_daemon(Response::Contacts(all)).unwrap();
+            };
+            show(&mut f, &present);
+            f.app.select(0).unwrap();
+            // Texts that must be somewhere, those that may go only to this contact, and history.
+            let mut texts: Vec<(String, Option<String>)> = vec![];
+            let mut history = vec![];
+            for step in 0..60 {
+                let what = random(9);
+                history.push(what);
+                match what {
+                    0 | 1 => {
+                        let t = format!("<{step}>");
+                        f.app.insert(&t);
+                        let safe = !f.app.homeless && !f.app.moved;
+                        texts.push((t, f.app.current.clone().filter(|_| safe)));
+                    }
+                    2 => f.key(KeyCode::Tab),
+                    3 => f.key(KeyCode::BackTab),
+                    4 => {
+                        let c = ["a", "b", "c"][random(3) as usize];
+                        match present.iter().position(|x| *x == c) {
+                            Some(i) => drop(present.remove(i)),
+                            None => present.push(c),
+                        }
+                        present.sort();
+                        show(&mut f, &present);
+                    }
+                    5 => {
+                        match asking.is_empty() {
+                            true => asking.push(step),
+                            false => asking.clear(),
+                        }
+                        let all = asking.iter().map(|n| request(*n, 0)).collect();
+                        f.app.on_daemon(Response::Requests(all)).unwrap();
+                    }
+                    _ => {
+                        sent_requests(&mut f);
+                        let warned = f.app.homeless || f.app.moved;
+                        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+                        let mut l = String::new();
+                        while f.requests.read_line(&mut l).is_ok() {
+                            if let Request::Send { id, text } = serde_json::from_str(&l).unwrap() {
+                                for (t, to) in &texts {
+                                    let wrong = to.as_ref().is_some_and(|to| *to != id);
+                                    assert!(
+                                        !text.contains(t) || !wrong || warned,
+                                        "seed {seed} {history:?}: {t} for {to:?} went to {id}"
+                                    );
+                                }
+                                if random(3) > 0 {
+                                    texts.retain(|(t, _)| !text.contains(t));
+                                } else {
+                                    // The answer may come after other changes.
+                                    if random(2) == 0 {
+                                        f.key(KeyCode::Tab);
+                                    }
+                                    // The user has decided for this contact.
+                                    for (_, to) in texts.iter_mut().filter(|t| text.contains(&t.0))
+                                    {
+                                        *to = to.is_some().then(|| id.clone());
+                                    }
+                                    let error = "full".into();
+                                    let r = Response::NotSent { id, text, error };
+                                    f.app.on_daemon(r).unwrap();
+                                }
+                            }
+                            l.clear();
+                        }
+                    }
+                }
+                let drafts = f.app.drafts.values().map(|d| d.0.iter().collect());
+                let all: Vec<String> = drafts.chain([written(&f)]).collect();
+                let all = all.join("|");
+                for (t, _) in &texts {
+                    let n = all.matches(t.as_str()).count();
+                    assert_eq!(n, 1, "seed {seed} {history:?}: {t} in {all}");
+                }
+                assert!(f.app.cursor <= f.app.input.len());
+            }
+        }
+    }
+
+    /// What is shown is always one part of the history without gaps, also while messages arrive.
+    #[test]
+    fn random_reading_has_no_gaps() {
+        let (mut f, dir, rx) = with_history("random");
+        f.app.select(0).unwrap();
+        f.settle();
+        let peer = PeerId([1; 32]);
+        let mut real: Vec<i64> = vec![];
+        let mut random = dice(7);
+        for step in 0..1500 {
+            let what = random(12);
+            match what {
+                0..=2 => f.app.on_event(Event::Key(KeyCode::PageUp.into())).map(drop),
+                3..=5 => f
+                    .app
+                    .on_event(Event::Key(KeyCode::PageDown.into()))
+                    .map(drop),
+                6 => {
+                    let k = KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL);
+                    f.app.on_event(Event::Key(k)).map(drop)
+                }
+                7 | 8 => {
+                    let store = f.store.as_ref().unwrap();
+                    let mid = format!("{:032x}", 5000 + step);
+                    store.receive(peer, &mid, 0, "new").unwrap();
+                    f.app.on_daemon(Response::Changed)
+                }
+                9 => {
+                    f.app.start_search(&format!("m{}.", random(1000)));
+                    answer_search(&mut f, &rx);
+                    f.app.on_event(Event::Key(KeyCode::Enter.into())).map(drop)
+                }
+                10 => f.app.step(1).and_then(|()| f.app.step(1)),
+                _ => Ok(()),
+            }
+            .unwrap();
+            // Sometimes more happens before the answers come.
+            if random(3) == 0 {
+                continue;
+            }
+            f.settle();
+            let store = f.store.as_ref().unwrap();
+            if what == 7 || what == 8 || real.is_empty() || step % 50 == 0 {
+                let all = store.history(peer, 100_000).unwrap();
+                real = all.iter().map(|m| m.seq).collect();
+            }
+            let shown: Vec<i64> = f.app.messages.iter().map(|m| m.seq).collect();
+            assert!(!shown.is_empty(), "step {step}");
+            if real.last() < shown.last() {
+                let all = store.history(peer, 100_000).unwrap();
+                real = all.iter().map(|m| m.seq).collect();
+            }
+            let at = real.iter().position(|s| *s == shown[0]);
+            let at = at.unwrap_or_else(|| {
+                panic!(
+                    "step {step} ({what}): {shown:?} {:?} {:?}",
+                    f.app.current,
+                    real.len()
+                )
+            });
+            assert_eq!(real[at..at + shown.len()], shown, "step {step}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invisible_text_is_not_sent() {
+        let mut f = Fake::new(0);
+        f.app
+            .on_daemon(Response::Contacts(vec![contact("a")]))
+            .unwrap();
+        f.app.select(0).unwrap();
+        sent_requests(&mut f);
+        f.app.insert("\u{200b} \u{3164}");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!sent_requests(&mut f).contains("Send"));
+        f.app.insert("x");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent(&mut f), ["\u{200b} \u{3164}x"]);
     }
 }

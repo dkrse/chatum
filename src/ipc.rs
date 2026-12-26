@@ -79,6 +79,7 @@ pub enum Response {
     Error(String),
     /// The answer to `Send` if the message was not stored. The user gets the text back.
     NotSent {
+        id: String,
         text: String,
         error: String,
     },

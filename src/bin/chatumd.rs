@@ -7,6 +7,7 @@ use chatum::net::{Node, Options, with_port};
 use chatum::store::mail::mailbox_state;
 use chatum::store::requests::{Asked, request_kind, request_state};
 use chatum::store::{FileMeta, Store, file_state};
+use chatum::text::{clean, is_blank};
 use chatum::{backup, discovery, log, notify, process};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
@@ -23,6 +24,7 @@ async fn main() -> Result<()> {
     let paths = Paths::resolve()?;
     paths.prepare()?;
     let cfg = paths.load_config()?;
+    let downloads = paths.downloads(&cfg)?;
     let identity = Identity::load_or_create(&paths.data.join("identity.key"))?;
 
     // Before stopping the running version: it may be newer than this one.
@@ -35,7 +37,7 @@ async fn main() -> Result<()> {
         Store::open(&db)?,
         Options {
             port: cfg.port,
-            downloads: paths.downloads(&cfg)?,
+            downloads,
             name: cfg.my_name(),
             requests: cfg.requests,
         },
@@ -183,11 +185,14 @@ fn handle(node: &Arc<Node>, req: Request, port: u16) -> Result<Response> {
                 bail!("this is your own ID");
             }
             let name = valid_name(&name)?;
-            let addrs = addrs
-                .iter()
-                .map(|a| with_port(a))
-                .collect::<Result<Vec<_>>>()?;
-            node.store.put_contact(id, name, &addrs)?;
+            let mut unique = vec![];
+            for a in &addrs {
+                let a = with_port(a)?;
+                if !unique.contains(&a) {
+                    unique.push(a);
+                }
+            }
+            node.store.put_contact(id, name, &unique)?;
             node.activate(id);
             node.sync_all();
         }
@@ -233,20 +238,20 @@ fn handle(node: &Arc<Node>, req: Request, port: u16) -> Result<Response> {
         }
         Request::Send { id, text } => {
             let store = || {
-                let id = known(&id)?;
-                if text.trim().is_empty() {
+                let peer = known(&id)?;
+                if is_blank(&clean(&text)) {
                     bail!("the message is empty");
                 }
                 if text.len() > MAX_TEXT {
                     bail!("the message is too long (maximum {} KiB)", MAX_TEXT / 1024);
                 }
-                node.store.queue(id, &text)?;
-                node.wake(id);
+                node.store.queue(peer, &text)?;
+                node.wake(peer);
                 Ok(())
             };
             if let Err(e) = store() {
                 let error = format!("{e:#}");
-                return Ok(Response::NotSent { text, error });
+                return Ok(Response::NotSent { id, text, error });
             }
         }
         Request::SendFile {
@@ -333,7 +338,7 @@ fn handle(node: &Arc<Node>, req: Request, port: u16) -> Result<Response> {
 
 fn valid_name(name: &str) -> Result<&str> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+    if is_blank(name) || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         bail!("a name must have 1 to {MAX_NAME} characters");
     }
     Ok(name)

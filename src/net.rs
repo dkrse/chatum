@@ -378,7 +378,9 @@ impl Node {
             node.activate(c.id);
         }
         node.hosts_changed()?;
-        node.store.empty_log()?;
+        if !node.store.empty_log()? {
+            node.keys_used.notify_one();
+        }
         tokio::spawn(node.clone().accept_loop());
         let n = node.clone();
         tokio::spawn(async move {
@@ -386,8 +388,10 @@ impl Node {
                 n.keys_used.notified().await;
                 // Many keys are usually used shortly after each other.
                 sleep(Duration::from_secs(10)).await;
-                if let Err(e) = n.store.empty_log() {
-                    log!("cannot empty the database log: {e:#}");
+                match n.store.empty_log() {
+                    Ok(true) => {}
+                    Ok(false) => n.keys_used.notify_one(),
+                    Err(e) => log!("cannot empty the database log: {e:#}"),
                 }
             }
         });

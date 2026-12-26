@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.7.2 - 2026-12-26
+
+Works with 0.3 to 0.7.1. The database is the same.
+
+### Fixed
+- `chatum` started without a terminal, for example from a script or with its output in a pipe, crashed. It says
+  now that the chat needs a terminal.
+- A message or a contact name made only of invisible characters was accepted. Now it is refused as empty.
+- The same address given twice for a contact was stored and tried twice.
+
+## 0.7.1 - 2026-12-26
+
+Works with 0.3 to 0.7.0. The database is the same.
+
+### Fixed
+- While a long history was exported or backed up, the daemon could stop for 5 seconds again and again, and used
+  mailbox keys could stay in the database log. It no longer waits and tries again later.
+- A message for an offline contact whose mailbox could not be reached for 30 days was not offered to the
+  mailbox any more, only sent directly.
+- A text that could not be sent was lost if its contact had just been removed, or appeared under a shown
+  request instead of its contact.
+- On a computer with more than 16 networks, for example with Docker, the LAN could be left out when looking for
+  contacts. The main network always comes first now.
+
+## 0.7.0 - 2026-12-26
+
+Works with 0.3 to 0.6.6. The database is the same. The daemon and the chat must have the same version;
+`install.sh` replaces both.
+
+### Added
+- Every contact has its own unsent text. Tab no longer takes what you write to somebody else. ✎ in the
+  list marks contacts with an unsent text.
+- Searching in the messages of all contacts: Ctrl+F or `/search` in the chat, and `chatum search <word...>`.
+  Case and accents do not matter. A found message opens among those around it.
+- Ctrl+End goes back to the newest message.
+- `packaging/test-lan.sh` tests that computers find each other in a simulated network.
+
+### Fixed
+- Computers on the LAN did not find each other when a VPN was the default route, or in the second of two
+  networks. They are looked for in every network now.
+- On FreeBSD a question for a password went on and used a whole processor when its terminal disappeared.
+
+## 0.6.6 - 2026-12-26
+
+Works with 0.3 to 0.6.5. The database is the same.
+
+### Fixed
+- Part of a message with emoji such as ❤️ was not visible: long rows were cut off at the edge of the
+  window. The cursor and selecting with the mouse were also in the wrong place after them.
+- With more contacts and requests than fit into the window, the current one was not visible. The list
+  moves now and says how many are hidden and unread.
+- A long name hid the number of unread messages. The name is shortened now.
+- A file that its sender could not read was asked for every 5 seconds forever, and held up all other
+  files from the same contact. It fails now and can be accepted again.
+- A wrong `download_dir` stopped the running daemon before the new one refused to start. Port 0, which
+  others cannot find, is refused as well.
+- A file with an apostrophe in its name could not be sent by dropping it on the terminal.
+- Control keys wrote invisible letters into a password. Ctrl+U clears it now.
+
 ## 0.6.5 - 2026-12-26
 
 Works with 0.3 to 0.6.4. The database is the same.

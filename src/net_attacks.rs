@@ -493,7 +493,8 @@ async fn cancelled_or_finished_offers_cannot_be_read() {
 }
 
 /// Offers `offer` to a victim that accepts it, answers every request with `reply`, and returns
-/// the resulting state, detail and the names in the download directory.
+/// the resulting state, detail and the names in the download directory. An empty reply is what a
+/// sender does that cannot read its file.
 async fn hostile_sender(offer: FileMeta, reply: Vec<u8>) -> (u8, String, Vec<String>) {
     let (v, e) = victim_and_evil();
     let c = e.connect(v.id, addr(&v)).await.unwrap();
@@ -508,6 +509,10 @@ async fn hostile_sender(offer: FileMeta, reply: Vec<u8>) -> (u8, String, Vec<Str
         while let Ok((mut tx, mut rx)) = c2.accept_bi().await {
             let data = rx.read_to_end(MAX_MAIL_FRAME).await.unwrap();
             let answer = match serde_json::from_slice(&data) {
+                Ok(Frame::Get { .. }) if reply.is_empty() => {
+                    let _ = tx.reset(VarInt::from_u32(2));
+                    continue;
+                }
                 Ok(Frame::Get { offset, .. }) => {
                     let rest = reply.get(1 + offset as usize..).unwrap_or_default();
                     [&reply[..1], rest].concat()
@@ -552,6 +557,9 @@ async fn hostile_file_content() {
         state == FAILED && why.contains("no longer available"),
         "{why}"
     );
+    // Asking again and again would also hold up all other files.
+    let (state, why, _) = hostile_sender(ok(), vec![]).await;
+    assert!(state == FAILED && why.contains("cannot read"), "{why}");
 }
 
 #[tokio::test]

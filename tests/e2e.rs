@@ -750,7 +750,7 @@ fn garbage_does_not_break_the_daemon() {
     }
     let refused = a.ipc(r#"{"Send":{"id":"x","text":"y"}}"#);
     assert!(
-        refused.starts_with(r#"{"NotSent":{"text":"y","#),
+        refused.starts_with(r#"{"NotSent":{"id":"x","text":"y","#),
         "{refused}"
     );
     a.fails(&["add", "me", &a.id], "own ID");
@@ -1245,9 +1245,45 @@ fn closed_terminal_ends_the_chat() {
     let file = b.home.join("saved");
     let mut t = Terminal::open(&b, "/usr/bin:/bin", &["backup", file.to_str().unwrap()]);
     t.wait("New password for the backup: ");
+    // Later than the program starts to wait for it, which makes a difference on FreeBSD.
+    std::thread::sleep(Duration::from_millis(500));
     t.close();
     until("the question ends", || t.chat.try_wait().unwrap().is_some());
     assert!(!file.exists());
+}
+
+/// A mistake in the configuration must not cost the user the daemon that runs.
+#[test]
+fn wrong_configuration_does_not_stop_the_running_daemon() {
+    let mut n = Node::new(false);
+    let good = std::fs::read_to_string(n.home.join("config.json")).unwrap();
+    for (key, why) in [
+        (r#""download_dir":"files""#, "download_dir"),
+        (r#""port":0"#, "port"),
+        (r#""prot":1"#, "prot"),
+    ] {
+        let bad = good.replace(r#""notifications":false"#, key);
+        let bad = match key.starts_with("\"port") {
+            true => format!("{{{key}}}"),
+            false => bad,
+        };
+        std::fs::write(n.home.join("config.json"), bad).unwrap();
+        let mut second = Command::new(env!("CARGO_BIN_EXE_chatumd"))
+            .env("CHATUM_HOME", &n.home)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        while second.try_wait().unwrap().is_none() && t.elapsed().as_secs() < 5 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = second.kill();
+        let o = second.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && said.contains(why), "{key}: {said}");
+        assert!(n.run(&["list"]).0, "{key} stopped the daemon: {said}");
+        assert!(n.daemon.as_mut().unwrap().try_wait().unwrap().is_none());
+    }
 }
 
 #[test]
@@ -1257,7 +1293,8 @@ fn password_in_a_real_terminal() {
     let ask = |second: &str| {
         let mut t = Terminal::open(&n, "/usr/bin:/bin", &["backup", file.to_str().unwrap()]);
         t.wait("New password for the backup: ");
-        t.write("long enougx\x7fh password\r");
+        // Ctrl+U starts again and other control keys write nothing.
+        t.write("wrong\x15long enougx\x7fh\x17\x01 password\r");
         t.wait("Repeat the password: ");
         t.write(second);
         until("end", || t.chat.try_wait().unwrap().is_some());
@@ -1499,4 +1536,75 @@ fn chat_does_not_claim_to_have_copied() {
     t.write("\x1bOR\x03"); // F3, Ctrl+C
     t.wait("\x1b]52;c;dGV4dA==");
     t.wait("Perhaps");
+}
+
+#[test]
+fn searching_the_history() {
+    let (mut a, mut b) = Node::pair();
+    a.ok(&["send", "peer", "\u{10e}akujem za pomoc"]);
+    a.ok(&["send", "peer", "nieco ine"]);
+    until("delivered", || a.log().matches("delivered").count() == 2);
+    b.ok(&["send", "peer", "dakujem aj ja,\ntu je VIAC riadkov"]);
+    until("answer", || a.log().contains("VIAC"));
+    let s = a.ok(&["search", "DAKUJEM"]);
+    let at = |t: &str| s.find(t).unwrap_or_else(|| panic!("{t} in {s}"));
+    assert!(at("to peer: \u{10e}akujem") < at("from peer: dakujem"));
+    assert!(s.contains("\n    | tu je") && !s.contains("nieco"));
+    // All words in any order, as one argument or more.
+    for words in [&["viac", "dakujem"][..], &["viac dakujem"]] {
+        let s = a.ok(&[&["search"], words].concat());
+        assert_eq!(s.matches("peer: ").count(), 1, "{s}");
+    }
+    assert!(a.ok(&["search", "%"]).contains("Nothing found."));
+    a.fails(&["search", " "], "nothing to search for");
+    a.fails(&["search"], "unknown command");
+    // It also works without the daemon and finds messages of removed contacts.
+    a.ok(&["remove", "peer"]);
+    a.stop();
+    assert!(a.ok(&["search", "viac"]).contains(&b.id));
+
+    let mut t = Terminal::open(&b, "/usr/bin:/bin", &[]);
+    t.wait("/help");
+    t.write("draft\x06"); // Ctrl+F
+    t.wait("accents");
+    t.write("pomoc\r");
+    t.wait("\u{b7} 1 "); // the number of results
+    t.write("\r");
+    t.wait("draft");
+    t.write("\x18");
+    until("quit", || t.chat.try_wait().unwrap().is_some());
+    b.stop();
+}
+
+#[test]
+fn chat_without_a_terminal_says_so() {
+    let n = Node::new(false);
+    let (ok, s) = n.run(&[]);
+    assert!(
+        !ok && s.starts_with("error: the chat needs a terminal"),
+        "{s:?}"
+    );
+    assert!(!s.contains('\x1b'), "{s:?}");
+}
+
+#[test]
+fn invisible_texts_and_names_are_refused() {
+    let (a, b) = Node::pair();
+    let id = "7".repeat(64);
+    for hidden in ["\u{200b}", " \u{2060}\n", "\u{3164}"] {
+        a.fails(&["send", "peer", hidden], "the message is empty");
+        a.fails(&["add", hidden, &id], "a name must have");
+        a.fails(&["rename", "peer", hidden], "a name must have");
+    }
+    assert!(a.messages("sent").is_empty() && b.messages("received").is_empty());
+}
+
+#[test]
+fn repeated_address_is_kept_once() {
+    let n = Node::new(false);
+    let id = "7".repeat(64);
+    n.ok(&["add", "x", &id, "10.0.0.1", "10.0.0.2", "10.0.0.1:47700"]);
+    let list = n.ok(&["list"]);
+    assert_eq!(list.matches("10.0.0.1:47700").count(), 1, "{list}");
+    assert!(list.contains("10.0.0.2:47700"), "{list}");
 }

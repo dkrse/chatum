@@ -120,6 +120,12 @@ impl Paths {
     pub fn load_config(&self) -> Result<Config> {
         match fs::read(&self.config) {
             Ok(b) => serde_json::from_slice(&b)
+                .map_err(anyhow::Error::from)
+                .and_then(|c: Config| match c.port {
+                    // Others could not find a port that changes with every start.
+                    0 => bail!("port must be 1 to 65535"),
+                    _ => Ok(c),
+                })
                 .with_context(|| format!("invalid configuration {}", self.config.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e.into()),
@@ -148,7 +154,7 @@ mod tests {
             downloads: dir.join("files"),
         };
         assert_eq!(paths.load_config().unwrap().port, DEFAULT_PORT);
-        for bad in ["", r#"{"prot": 5}"#, r#"{"port": 70000}"#] {
+        for bad in ["", r#"{"prot": 5}"#, r#"{"port": 70000}"#, r#"{"port": 0}"#] {
             fs::write(&paths.config, bad).unwrap();
             assert!(paths.load_config().is_err(), "{bad}");
         }

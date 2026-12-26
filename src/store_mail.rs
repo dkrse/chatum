@@ -779,11 +779,23 @@ impl Store {
 
     // ---- Housekeeping
 
-    /// Used keys also stay in the write-ahead log until it is emptied.
-    pub fn empty_log(&self) -> Result<()> {
-        self.db()
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        Ok(())
+    /// Used keys also stay in the write-ahead log until it is emptied. False if somebody reads the
+    /// database, for example an export: waiting for them would stop the whole daemon.
+    pub fn empty_log(&self) -> Result<bool> {
+        let db = self.db();
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        });
+        db.busy_timeout(BUSY)?;
+        match busy {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                Ok(false)
+            }
+            busy => Ok(busy? == 0),
+        }
     }
 
     pub fn route_hosts(&self) -> Result<HashSet<PeerId>> {
@@ -796,12 +808,16 @@ impl Store {
     pub fn prune_mail(&self) -> Result<()> {
         // Not BEGIN and COMMIT in the batch: after an error the transaction would stay open and
         // swallow everything stored later.
+        // A message whose parcel no host ever got is sealed again.
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute_batch(&format!(
             "DELETE FROM held WHERE ts<unixepoch()-{KEEP_PARCELS}*86400;
              DELETE FROM parcels WHERE ts<unixepoch()-{KEEP_PARCELS}*86400;
              DELETE FROM parcels_sent WHERE parcel NOT IN (SELECT seq FROM parcels);
+             UPDATE messages SET mailed=0 WHERE outgoing=1 AND state=0 AND cancelled<2 AND mailed=1
+                 AND NOT EXISTS(SELECT 1 FROM parcels p WHERE p.peer=messages.peer
+                     AND p.id=messages.mid);
              DELETE FROM chains_in WHERE EXISTS(SELECT 1 FROM chains_in n WHERE n.peer=chains_in.peer
                  AND n.rowid>chains_in.rowid AND n.known>0
                  AND n.known<unixepoch()-{KEEP_CHAINS}*86400);
@@ -1226,5 +1242,48 @@ mod tests {
             let n: i64 = a.db().query_row(&sql, [], |r| r.get(0)).unwrap();
             assert_eq!(n, 0, "{t}");
         }
+    }
+
+    /// For example while the history is being exported.
+    #[test]
+    fn a_long_reading_does_not_stop_the_daemon() {
+        let dir = std::env::temp_dir().join(format!("chatum-log-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("chatum.db");
+        let s = Store::open(&db).unwrap();
+        s.put_contact(A, "a", &[]).unwrap();
+        s.queue(A, "1").unwrap();
+        let reader = Store::open_read_only(&db).unwrap();
+        let count = |sql: &str| {
+            reader.db().execute_batch(sql).unwrap();
+            reader.history(A, 9).unwrap().len()
+        };
+        assert_eq!(count("BEGIN"), 1);
+        s.queue(A, "2").unwrap();
+        let t = std::time::Instant::now();
+        assert!(!s.empty_log().unwrap(), "has to be tried again");
+        assert!(t.elapsed().as_millis() < 1000, "{:?}", t.elapsed());
+        assert_eq!(count("COMMIT"), 2);
+        assert!(s.empty_log().unwrap());
+        let log = std::fs::metadata(dir.join("chatum.db-wal")).unwrap();
+        assert_eq!(log.len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// No mailbox could be reached for a month.
+    #[test]
+    fn expired_parcel_that_was_never_handed_over_is_made_again() {
+        let (a, b) = pair();
+        for t in ["waits", "handed over"] {
+            a.queue(B, t).unwrap();
+        }
+        a.seal_pending(A, B).unwrap();
+        let second = a.parcels(B, H, false).unwrap().remove(1);
+        a.parcel_sent(B, H, &second).unwrap();
+        a.run_sql("UPDATE parcels SET ts=ts-31*86400");
+        a.prune_mail().unwrap();
+        let v = blobs(&a, A, B);
+        assert_eq!(v.len(), 1);
+        assert_eq!(open(&b, &v[0]).unwrap(), "waits");
     }
 }

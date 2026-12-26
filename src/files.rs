@@ -14,6 +14,8 @@ const BLOCK: usize = 256 * 1024;
 const STALL: Duration = Duration::from_secs(30);
 const READY: u8 = 0;
 const UNAVAILABLE: u8 = 1;
+/// The sender closes the stream with this if it cannot read the file.
+const UNREADABLE: u32 = 2;
 
 /// A file name from a peer: no directories, hidden files, options or control characters.
 pub fn safe_name(name: &str) -> String {
@@ -101,6 +103,17 @@ fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
         }
     }
     Err(std::io::Error::other("too many files with this name"))
+}
+
+/// Why the data did not come.
+fn interrupted(e: quinn::ReadError) -> Stop {
+    match e {
+        // Asking again and again would also hold up the other files of this contact.
+        quinn::ReadError::Reset(code) if code == VarInt::from_u32(UNREADABLE) => {
+            Stop::Failed("the sender cannot read the file".into())
+        }
+        e => Stop::Later(e.into()),
+    }
 }
 
 /// Why a download stopped.
@@ -252,12 +265,15 @@ impl Node {
         };
         let get = serde_json::to_vec(&get).map_err(|e| later(e.into()))?;
         let ask = async {
-            let (mut tx, mut rx) = conn.open_bi().await?;
-            tx.write_all(&get).await?;
+            let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| later(e.into()))?;
+            tx.write_all(&get).await.map_err(|e| later(e.into()))?;
             let _ = tx.finish();
             let mut status = [0];
-            rx.read_exact(&mut status).await?;
-            anyhow::Ok((rx, status[0]))
+            match rx.read_exact(&mut status).await {
+                Ok(()) => Ok((rx, status[0])),
+                Err(quinn::ReadExactError::ReadError(e)) => Err(interrupted(e)),
+                Err(e) => Err(Stop::Later(e.into())),
+            }
         };
         // The sender decides when a stream may be opened, so even that can take forever.
         let answer = tokio::select! {
@@ -271,7 +287,7 @@ impl Node {
                     "the file is no longer available at the sender".into(),
                 ));
             }
-            Ok(Err(e)) => return Err(later(e)),
+            Ok(Err(stop)) => return Err(stop),
             Err(_) => return Err(later(anyhow!("the sender does not respond"))),
         };
         // Only now: more than all file streams together, so that they cannot block messages.
@@ -300,7 +316,7 @@ impl Node {
                         break;
                     }
                     Ok(Err(e)) => {
-                        stop = Some(later(e.into()));
+                        stop = Some(interrupted(e));
                         break;
                     }
                     Err(_) => {
@@ -366,7 +382,7 @@ impl Node {
                 Ok(n) => buf.truncate(n),
                 Err(e) => {
                     log!("cannot read a file for {}: {e}", peer.id);
-                    let _ = tx.reset(VarInt::from_u32(2));
+                    let _ = tx.reset(VarInt::from_u32(UNREADABLE));
                     return;
                 }
             }

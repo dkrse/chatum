@@ -9,8 +9,8 @@ local network; elsewhere they connect over any VPN.
 
 Unpack the archive for your processor (`uname -m`) and install it for your user, without sudo:
 
-    tar -xzf chatum-0.6.5-aarch64.tar.gz
-    cd chatum-0.6.5-aarch64
+    tar -xzf chatum-0.7.2-aarch64.tar.gz
+    cd chatum-0.7.2-aarch64
     ./install.sh
 
 It works on Debian, Ubuntu, Fedora, Arch and other systems with glibc 2.27 or newer (not on Alpine),
@@ -18,7 +18,7 @@ puts the programs into `~/.local/bin` and runs the daemon in the background: wit
 starts with the computer, without it when you log in to a desktop. `./install.sh remove` uninstalls
 chatum and keeps your data.
 
-On FreeBSD use `chatum-0.6.5-freebsd-amd64.tar.gz` (FreeBSD 14 or newer) in the same way. The daemon
+On FreeBSD use `chatum-0.7.2-freebsd-amd64.tar.gz` (FreeBSD 14 or newer) in the same way. The daemon
 starts with the computer from a line in your crontab, which `remove` deletes again, and once more when
 you log in to a desktop: only then can it show notifications. On a server without a desktop look for
 requests with `chatum requests`.
@@ -74,11 +74,32 @@ when it opens the chat: Ctrl+Y accepts, Ctrl+N declines, Tab leaves it for later
 - Enter sends and Ctrl+Enter starts a new line. Many terminals cannot tell
   Ctrl+Enter from Enter; Alt+Enter does the same in them.
 - If a message cannot be stored, for example on a full disk, its text comes back to the input line.
-- If the open contact is removed in another terminal while you write, the chat shows another one. The
-  first Enter then only tells you who it is, the second one sends.
+- What you write stays with its contact. After Tab the next contact has its own text, and ✎ in the list
+  marks those with an unsent one. These texts are not stored: they are gone when you close the chat.
+- If the open contact is removed in another terminal while you write, the chat shows another one and
+  keeps your text in sight. The first Enter then only tells you who it is, the second one sends.
+- Tab goes through requests and contacts. If there are more than fit into the window, the list moves with
+  you and shows below how many are hidden, and how many of them have unread messages.
 - The chat loads the last 50 messages; older ones load while you scroll up with PgUp or the mouse
   wheel.
 - `chatum export` writes a ZIP with `chatum-export.json`. **The export is not encrypted.**
+
+### Searching
+
+Ctrl+F or `/search <words>` in the chat searches the messages of all contacts. Enter opens a found message
+among those around it, and Ctrl+End goes back to the newest one. Without the chat:
+
+    ./chatum search meeting friday
+
+![Messages found in all chats](docs/search.png)
+
+The pencil ✎ next to `krse` in the picture has nothing to do with searching: it marks a contact to whom you
+have started to write something and have not sent it yet (see [Messages](#messages)).
+
+- A message is found if it contains all the words, in any order, also as parts of longer words. Case and
+  accents do not matter: `dakujem` finds `Ďakujem`.
+- You get the last 100 matches. File names are searched too, the content of files is not.
+- `chatum search` also finds messages of removed contacts, and works without the daemon.
 
 ### Copying text and links
 
@@ -139,6 +160,7 @@ On that computer `chatum mailbox host krse` allows it without a request, also af
 - Nothing is downloaded before you accept. Files go directly between the two computers.
 - An interrupted transfer continues where it stopped. The SHA-256 of the result is checked. If the
   unfinished part was damaged, for example by a power failure, the file is downloaded again.
+- If the sender cannot read the file, the transfer fails and you can accept it again later.
 - The sender must keep the file unchanged until it is received; chatum does not copy it.
 - Received files are in `~/chatum-files` (see `download_dir`). Existing files are never replaced.
 
@@ -156,7 +178,9 @@ On that computer `chatum mailbox host krse` allows it without a request, also af
 
 - UDP 47700: encrypted connections (QUIC, TLS 1.3), accepted only from private IPv4 addresses (10/8,
   172.16/12, 192.168/16, 169.254/16, 100.64/10) and this computer. Any VPN that uses them works.
-- UDP 47701: LAN announcement (multicast 239.255.71.7) with the public key and port.
+- UDP 47701: LAN announcement (multicast 239.255.71.7) with the public key and port. It goes to every
+  network with a private address, so computers find each other also while a VPN is on, or with Wi-Fi and
+  a cable at once.
 - With a firewall, allow these ports on at least one of the two computers.
 
 Optional settings in `~/.config/chatum/config.json`:
@@ -194,7 +218,8 @@ If something does not work, look at the log: `journalctl --user -u chatumd -n 50
 - Anyone who can reach UDP port 47700 can send you a request. At most 50 wait at once, 5 from one
   address. `"requests": false` turns them off, but then a stranger can test whether you know a
   given ID.
-- Anyone on the same LAN can see your public key and that chatum is running. `"lan_discovery": false`
+- Anyone in the same LAN, or in a VPN that passes on multicast, can see your public key and that chatum is
+  running. `"lan_discovery": false`
   only stops the announcements: anyone who can reach UDP port 47700 still gets your public key. Block
   the port on networks you do not trust.
 - Direct connections use new keys every time, but not for every message.
@@ -209,10 +234,12 @@ If something does not work, look at the log: `journalctl --user -u chatumd -n 50
                                     # FreeBSD: archive for that computer
     packaging/test-install.sh       # Linux: installs and removes the built archive in a sandbox
     packaging/test-clipboard.py     # Linux: copies from the chat in a real GNOME without a screen
+    packaging/test-lan.sh           # Linux: two computers find each other in a simulated network
 
 On FreeBSD one test is skipped, because it needs more loopback addresses than 127.0.0.1.
-The last two need `bwrap` (package bubblewrap) and do not touch your chatum or clipboard.
-`test-clipboard.py` also needs GNOME, and `cargo build` first.
+The scripts in `packaging` do not touch your chatum, clipboard or network. `test-install.sh` and
+`test-clipboard.py` need `bwrap` (package bubblewrap), `test-clipboard.py` also GNOME. Run `cargo build` before
+the last two.
 On Linux `build-release.sh` needs `zig` and `cargo-zigbuild` (for example `pip install ziglang cargo-zigbuild`).
 
 ## License
