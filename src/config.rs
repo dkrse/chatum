@@ -17,8 +17,9 @@ pub struct Config {
     pub notifications: bool,
     /// Include the message text in notifications.
     pub notification_text: bool,
-    /// The key that sends a message in the chat; the other one starts a new line.
-    pub send_key: SendKey,
+    /// Written by versions up to 0.6.0; without a meaning now, but such a file is still valid.
+    #[serde(rename = "send_key", skip_serializing)]
+    _send_key: serde::de::IgnoredAny,
     /// Directory for received files; "~/" means the home directory.
     pub download_dir: Option<String>,
     /// How this user is introduced to people they add; the default is user@computer.
@@ -44,33 +45,6 @@ impl Config {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SendKey {
-    #[serde(rename = "enter")]
-    Enter,
-    #[serde(rename = "ctrl+enter")]
-    CtrlEnter,
-}
-
-/// Changes one setting in the configuration file and keeps the others.
-pub fn save_send_key(file: &Path, key: SendKey) -> Result<()> {
-    // Keeps a symbolic link in place.
-    let file = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let mut all: serde_json::Map<String, serde_json::Value> = match fs::read(&file) {
-        Ok(b) => serde_json::from_slice(&b).context("invalid configuration")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(e.into()),
-    };
-    all.insert("send_key".into(), serde_json::to_value(key)?);
-    if let Some(dir) = file.parent() {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(&all)? + "\n")?;
-    fs::rename(&tmp, &file)?;
-    Ok(())
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -78,7 +52,7 @@ impl Default for Config {
             lan_discovery: true,
             notifications: true,
             notification_text: true,
-            send_key: SendKey::Enter,
+            _send_key: serde::de::IgnoredAny,
             download_dir: None,
             name: None,
             requests: true,
@@ -164,22 +138,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saving_the_send_key_keeps_other_settings() {
-        let dir = std::env::temp_dir().join(format!("chatum-config-{}", std::process::id()));
-        let file = dir.join("sub/config.json");
-        let read = || serde_json::from_slice::<Config>(&fs::read(&file).unwrap()).unwrap();
-        save_send_key(&file, SendKey::CtrlEnter).unwrap();
+    fn configuration_file() {
+        let dir = std::env::temp_dir().join(format!("chatum-load-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = Paths {
+            data: dir.clone(),
+            config: dir.join("config.json"),
+            socket: dir.join("s"),
+            downloads: dir.join("files"),
+        };
+        assert_eq!(paths.load_config().unwrap().port, DEFAULT_PORT);
+        for bad in ["", r#"{"prot": 5}"#, r#"{"port": 70000}"#] {
+            fs::write(&paths.config, bad).unwrap();
+            assert!(paths.load_config().is_err(), "{bad}");
+        }
+        // Saved by an older version.
+        fs::write(&paths.config, r#"{"port": 5, "send_key": "ctrl+enter"}"#).unwrap();
+        assert_eq!(paths.load_config().unwrap().port, 5);
+        let with = |d: &str| Config {
+            download_dir: Some(d.into()),
+            name: Some("\u{10d}".repeat(100)),
+            ..Default::default()
+        };
         assert_eq!(
-            (read().send_key, read().port),
-            (SendKey::CtrlEnter, DEFAULT_PORT)
+            paths.downloads(&Config::default()).unwrap(),
+            dir.join("files")
         );
-        fs::write(&file, r#"{"port": 5, "send_key": "ctrl+enter"}"#).unwrap();
-        save_send_key(&file, SendKey::Enter).unwrap();
-        assert_eq!((read().send_key, read().port), (SendKey::Enter, 5));
-        // A damaged file is not replaced.
-        fs::write(&file, "{").unwrap();
-        assert!(save_send_key(&file, SendKey::Enter).is_err());
-        assert_eq!(fs::read(&file).unwrap(), b"{");
+        assert_eq!(paths.downloads(&with("/x")).unwrap(), Path::new("/x"));
+        assert!(paths.downloads(&with("~/x")).unwrap().is_absolute());
+        assert!(paths.downloads(&with("x")).is_err());
+        assert_eq!(with("/x").my_name().chars().count(), MAX_NAME);
+        assert!(!Config::default().my_name().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 }

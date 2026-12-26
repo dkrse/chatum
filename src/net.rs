@@ -5,7 +5,7 @@ use crate::ipc::{Approval, MAX_TEXT};
 use crate::log;
 use crate::store::requests::request_state;
 use crate::store::{FileMeta, Store, file_state};
-use crate::text::clean;
+use crate::text::{clean, is_blank};
 use anyhow::{Context, Result, anyhow, bail};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, IdleTimeout, TransportConfig, VarInt};
@@ -571,7 +571,7 @@ impl Node {
         let name = clean(name).replace('\n', " ");
         let name: String = name.trim().chars().take(MAX_NAME).collect();
         let name = match name.trim() {
-            "" => &id.to_string()[..8],
+            n if is_blank(n) => &id.to_string()[..8],
             n => n,
         };
         match self.store.ask_contact(id, name, addr) {
@@ -1176,7 +1176,19 @@ mod tests {
         assert_eq!(with_port("100.100.1.2").unwrap(), "100.100.1.2:47700");
         assert_eq!(with_port("pc-peter:5000").unwrap(), "pc-peter:5000");
         assert!(with_port("8.8.8.8").is_err());
-        assert!(with_port("pc:abc").is_err());
+        for bad in [
+            "pc:abc",
+            "pc:0",
+            "pc:65536",
+            "",
+            ":5",
+            "::1",
+            "a b",
+            "http://pc",
+            "pc/x",
+        ] {
+            assert!(with_port(bad).is_err(), "{bad}");
+        }
     }
 }
 

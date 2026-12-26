@@ -114,15 +114,16 @@ impl Store {
 
     /// A contact wants to use this computer as a mailbox.
     pub fn ask_mailbox(&self, peer: PeerId) -> Result<(u8, bool)> {
-        let db = self.db();
-        let new = db.execute(
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let new = tx.execute(
             "INSERT INTO requests(peer,kind,name,addr,state,ts)
              SELECT id,1,'','',0,unixepoch() FROM contacts WHERE id=?1
              ON CONFLICT(peer,kind) DO NOTHING",
             [peer.to_string()],
         )? > 0;
         // Asked again after taking it back; the user is told at most once an hour.
-        let again: Option<bool> = db
+        let again: Option<bool> = tx
             .prepare_cached(
                 "UPDATE requests SET state=0 WHERE peer=?1 AND kind=1 AND state=3
                  RETURNING ts NOT BETWEEN unixepoch()-3600 AND unixepoch()",
@@ -131,18 +132,25 @@ impl Store {
             .optional()?;
         let again = again == Some(true);
         if again {
-            db.execute(
-                "UPDATE requests SET ts=unixepoch() WHERE peer=?1 AND kind=1",
-                [peer.to_string()],
+            // With a new number: notifications skip those already shown.
+            requests::forget(&tx, peer, request_kind::MAILBOX)?;
+            requests::answer(
+                &tx,
+                peer,
+                request_kind::MAILBOX,
+                "",
+                "",
+                request_state::WAITING,
             )?;
         }
-        let state = db
+        let state = tx
             .query_row(
                 "SELECT state FROM requests WHERE peer=?1 AND kind=1",
                 [peer.to_string()],
                 |r| r.get(0),
             )
             .optional()?;
+        tx.commit()?;
         Ok((state.unwrap_or(request_state::DECLINED), new || again))
     }
 
@@ -313,5 +321,25 @@ mod tests {
         }
         s.put_contact(id(9), &long, &[]).unwrap();
         assert_eq!(s.free_name(&long).unwrap().chars().count(), 40);
+    }
+
+    /// Notifications skip numbers they have already shown.
+    #[test]
+    fn repeated_mailbox_request_gets_a_new_number() {
+        let s = Store::memory();
+        s.put_contact(id(1), "x", &[]).unwrap();
+        s.ask_mailbox(id(1)).unwrap();
+        // A later request, already answered and forgotten.
+        s.ask_contact(id(2), "y", at("10.0.0.1:5")).unwrap();
+        let shown = s.requests().unwrap().last().unwrap().seq;
+        s.put_contact(id(2), "y", &[]).unwrap();
+        s.withdraw_mailbox_request(id(1)).unwrap();
+        s.db()
+            .execute_batch("UPDATE requests SET ts=ts-3601")
+            .unwrap();
+        assert_eq!(s.ask_mailbox(id(1)).unwrap(), (WAITING, true));
+        let r = s.requests().unwrap();
+        assert_eq!((r.len(), r[0].state, r[0].peer), (1, WAITING, id(1)));
+        assert!(r[0].seq > shown, "{} was already shown", r[0].seq);
     }
 }

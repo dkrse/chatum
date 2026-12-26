@@ -21,6 +21,19 @@ systemd() { systemctl --user show-environment > /dev/null 2>&1; }
 # Prints the other lines of the crontab.
 other_jobs() { crontab -l 2> /dev/null | grep -vF "$mark" || true; }
 
+# Removes our line from a file. The file is replaced only by a complete new one, so nothing is lost
+# on a full disk. It may be a link.
+without_mark() {
+    real=$(readlink -f "$1") || return 1
+    new=$real.chatum.$$
+    if cp -p "$real" "$new" && { grep -vF "$mark" "$real" > "$new" || [ $? = 1 ]; } &&
+        mv -f "$new" "$real"; then
+        return 0
+    fi
+    rm -f "$new"
+    return 1
+}
+
 running() {
     if [ "$os" = FreeBSD ]; then
         ps -x -U "$(id -u)" -o pid= -o stat= -o comm= |
@@ -65,8 +78,7 @@ if [ "${1:-}" = remove ]; then
     stop_all
     for f in $shells; do
         if grep -qF "$mark" "$f" 2> /dev/null; then
-            clean=$(grep -vF "$mark" "$f" || true)
-            printf '%s\n' "$clean" > "$f"
+            without_mark "$f" || echo "Cannot change $f, remove the line \"$mark\" yourself." >&2
         fi
     done
     if [ "$os" = FreeBSD ] && crontab -l 2> /dev/null | grep -qF "$mark"; then

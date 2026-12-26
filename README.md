@@ -3,14 +3,14 @@
 A small encrypted 1:1 chat for Linux and FreeBSD without its own server. Computers find each other on the
 local network; elsewhere they connect over any VPN.
 
-![The chat with contacts, read receipts and a received file](docs/chat.png)
+![The chat with contacts, read receipts, a link and a received file](docs/chat.png)
 
 ## Install or update
 
 Unpack the archive for your processor (`uname -m`) and install it for your user, without sudo:
 
-    tar -xzf chatum-0.5.2-aarch64.tar.gz
-    cd chatum-0.5.2-aarch64
+    tar -xzf chatum-0.6.5-aarch64.tar.gz
+    cd chatum-0.6.5-aarch64
     ./install.sh
 
 It works on Debian, Ubuntu, Fedora, Arch and other systems with glibc 2.27 or newer (not on Alpine),
@@ -18,7 +18,7 @@ puts the programs into `~/.local/bin` and runs the daemon in the background: wit
 starts with the computer, without it when you log in to a desktop. `./install.sh remove` uninstalls
 chatum and keeps your data.
 
-On FreeBSD use `chatum-0.5.2-freebsd-amd64.tar.gz` (FreeBSD 14 or newer) in the same way. The daemon
+On FreeBSD use `chatum-0.6.5-freebsd-amd64.tar.gz` (FreeBSD 14 or newer) in the same way. The daemon
 starts with the computer from a line in your crontab, which `remove` deletes again, and once more when
 you log in to a desktop: only then can it show notifications. On a server without a desktop look for
 requests with `chatum requests`.
@@ -65,15 +65,40 @@ when it opens the chat: Ctrl+Y accepts, Ctrl+N declines, Tab leaves it for later
 
 - States: waiting, in mailbox (see below), delivered, read. A waiting message is stored on the
   sender's disk until the other side connects and has accepted the sender.
-- `chatum cancel <contact>` or Ctrl+X in the chat cancels the last waiting message. The other
+- `chatum cancel <contact>` or Ctrl+Z in the chat cancels the last waiting message. The other
   side sees that a message was cancelled, not its text. If the message was already read,
   it is shown as read instead.
 - `chatum remove <contact>` disconnects the contact and cancels waiting messages. History is
   kept. The contact is not told, and still gets messages that are already in a mailbox.
-- In the chat Enter sends and Ctrl+Enter starts a new line. F2 swaps them, and the choice is
-  remembered. Many terminals cannot tell Ctrl+Enter from Enter; Alt+Enter does the same in them.
-- The chat loads the last 50 messages; older ones load while you scroll up with PgUp.
+- In the chat F1 or `/help` shows all keys, and Ctrl+X quits. (Some terminals keep F1 for themselves.)
+- Enter sends and Ctrl+Enter starts a new line. Many terminals cannot tell
+  Ctrl+Enter from Enter; Alt+Enter does the same in them.
+- If a message cannot be stored, for example on a full disk, its text comes back to the input line.
+- If the open contact is removed in another terminal while you write, the chat shows another one. The
+  first Enter then only tells you who it is, the second one sends.
+- The chat loads the last 50 messages; older ones load while you scroll up with PgUp or the mouse
+  wheel.
 - `chatum export` writes a ZIP with `chatum-export.json`. **The export is not encrypted.**
+
+### Copying text and links
+
+A long link takes several rows in the chat, but it is copied as one line. Line ends are copied only
+where the sender wrote them.
+
+![A long link copied with a double click](docs/copy.png)
+
+- With the mouse: select the text, it is copied when you release the button. A double click copies a
+  whole link or word. The selection stays in the window with messages.
+- Without a mouse: F3, then Up and Down choose a message, Left and Right the whole message or only a
+  link in it. Ctrl+C copies it, Esc goes back.
+- Paste as usual. Ctrl+Shift+C is not needed: most terminals keep it for their own selection, and there
+  is none, because the mouse belongs to the chat.
+- The chat sets the clipboard of the desktop itself; no other program is needed. Over ssh it can only ask
+  the terminal, and not every terminal does it. The chat then says "Perhaps not copied": press F3 and V.
+  This shows the message alone, so that you can select it and copy it with the terminal, usually with
+  Ctrl+Shift+C.
+- While you hold Shift, most terminals use the mouse as they do without chatum, for example to paste with
+  the middle button.
 
 ## Mailbox: messages while you are offline
 
@@ -112,7 +137,8 @@ On that computer `chatum mailbox host krse` allows it without a request, also af
     ./chatum reject 12                  # refuse, or stop receiving
 
 - Nothing is downloaded before you accept. Files go directly between the two computers.
-- An interrupted transfer continues where it stopped. The SHA-256 of the result is checked.
+- An interrupted transfer continues where it stopped. The SHA-256 of the result is checked. If the
+  unfinished part was damaged, for example by a power failure, the file is downloaded again.
 - The sender must keep the file unchanged until it is received; chatum does not copy it.
 - Received files are in `~/chatum-files` (see `download_dir`). Existing files are never replaced.
 
@@ -140,13 +166,11 @@ Optional settings in `~/.config/chatum/config.json`:
       "lan_discovery": true,
       "notifications": true,
       "notification_text": true,
-      "send_key": "enter",
       "download_dir": "~/chatum-files",
       "name": "krse",
       "requests": true
     }
 
-- `send_key` is `"enter"` or `"ctrl+enter"`.
 - `name` is how you are introduced to people you add. Without it they see your user and computer name,
   like `krse@laptop`.
 - With `"requests": false` strangers cannot ask; then both sides have to add each other.
@@ -170,8 +194,9 @@ If something does not work, look at the log: `journalctl --user -u chatumd -n 50
 - Anyone who can reach UDP port 47700 can send you a request. At most 50 wait at once, 5 from one
   address. `"requests": false` turns them off, but then a stranger can test whether you know a
   given ID.
-- Anyone on the same LAN can see your public key and that chatum is running. `"lan_discovery": false` only stops the announcements: anyone who can
-  reach UDP port 47700 still gets your public key. Block the port on networks you do not trust.
+- Anyone on the same LAN can see your public key and that chatum is running. `"lan_discovery": false`
+  only stops the announcements: anyone who can reach UDP port 47700 still gets your public key. Block
+  the port on networks you do not trust.
 - Direct connections use new keys every time, but not for every message.
 - A contact can have at most 10,000 unread messages with you; more wait at the sender. Read messages
   are not limited.
@@ -182,8 +207,12 @@ If something does not work, look at the log: `journalctl --user -u chatumd -n 50
     cargo test                      # unit and end-to-end tests
     packaging/build-release.sh      # Linux: archives for x86_64 and aarch64, glibc 2.27+
                                     # FreeBSD: archive for that computer
+    packaging/test-install.sh       # Linux: installs and removes the built archive in a sandbox
+    packaging/test-clipboard.py     # Linux: copies from the chat in a real GNOME without a screen
 
 On FreeBSD one test is skipped, because it needs more loopback addresses than 127.0.0.1.
+The last two need `bwrap` (package bubblewrap) and do not touch your chatum or clipboard.
+`test-clipboard.py` also needs GNOME, and `cargo build` first.
 On Linux `build-release.sh` needs `zig` and `cargo-zigbuild` (for example `pip install ziglang cargo-zigbuild`).
 
 ## License

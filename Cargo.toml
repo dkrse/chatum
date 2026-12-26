@@ -1,6 +1,6 @@
 [package]
 name = "chatum"
-version = "0.5.2"
+version = "0.6.5"
 edition = "2024"
 authors = ["krse"]
 description = "A small encrypted 1:1 chat for Linux and FreeBSD without its own server"
@@ -9,13 +9,14 @@ repository = "https://github.com/dkrse/chatum"
 
 [dependencies]
 anyhow = "1.0.105"
+arboard = { version = "3.7.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 ratatui = "0.30"
 ring = "0.17.14"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
-rustix = { version = "1", features = ["process", "system"] }
+rustix = { version = "1", features = ["event", "process", "system"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 socket2 = { version = "0.6.7", features = ["all"] }
@@ -23,6 +24,10 @@ tokio = { version = "1", features = ["rt", "net", "macros", "signal", "sync", "t
 unicode-width = "0.2.3"
 zbus = { version = "6.8.0", default-features = false, features = ["tokio"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+zbus = { version = "6.8.0", default-features = false, features = ["tokio", "service"] }
+rustix = { version = "1", features = ["pty", "termios"] }
 
 [profile.release]
 lto = true

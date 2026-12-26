@@ -15,6 +15,8 @@ struct Node {
     port: u16,
     id: String,
     daemon: Option<Child>,
+    /// Address of a private D-Bus; the tests never use the desktop of whoever runs them.
+    bus: String,
 }
 
 impl Node {
@@ -23,11 +25,10 @@ impl Node {
         let n = N.fetch_add(1, Ordering::Relaxed);
         let home = std::env::temp_dir().join(format!("chatum-test-{}-{n}", std::process::id()));
         std::fs::create_dir(&home).unwrap();
-        let port = UdpSocket::bind("0.0.0.0:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Below the ports the system gives to others, who could take it while the daemon is stopped.
+        let port = std::iter::repeat_with(|| 12_000 + (random() % 20_000) as u16)
+            .find(|p| UdpSocket::bind(("0.0.0.0", *p)).is_ok())
+            .unwrap();
         let cfg = format!(r#"{{"port":{port},"lan_discovery":{lan},"notifications":false}}"#);
         std::fs::write(home.join("config.json"), cfg).unwrap();
         let mut node = Self {
@@ -35,6 +36,7 @@ impl Node {
             port,
             id: String::new(),
             daemon: None,
+            bus: "unix:path=/nonexistent".into(),
         };
         node.start();
         node.id = node.ok(&["id"]).trim().into();
@@ -63,6 +65,7 @@ impl Node {
             Command::new(env!("CARGO_BIN_EXE_chatumd"))
                 .env("CHATUM_HOME", &self.home)
                 .env("CHATUM_TEST_FAST", "1")
+                .env("DBUS_SESSION_BUS_ADDRESS", &self.bus)
                 .stderr(log)
                 .spawn()
                 .unwrap(),
@@ -740,11 +743,16 @@ fn garbage_does_not_break_the_daemon() {
         "",
         "{",
         "[]",
-        r#"{"Send":{"id":"x","text":"y"}}"#,
+        r#"{"Cancel":{"id":"x","all":true}}"#,
         r#"{"Nope":1}"#,
     ] {
         assert!(a.ipc(l).contains("Error"), "{l}");
     }
+    let refused = a.ipc(r#"{"Send":{"id":"x","text":"y"}}"#);
+    assert!(
+        refused.starts_with(r#"{"NotSent":{"text":"y","#),
+        "{refused}"
+    );
     a.fails(&["add", "me", &a.id], "own ID");
     a.fails(&["add", "z", &"ab".repeat(32), "8.8.8.8"], "not a private");
     a.fails(&["add", "peer", &"ab".repeat(32)], "already used");
@@ -1068,4 +1076,427 @@ fn history_without_a_key_does_not_get_a_new_one() {
         .unwrap();
     assert!(!o.status.success());
     assert!(!a.home.join("identity.key").exists());
+}
+
+/// The chat in a terminal of 80x24 characters.
+struct Terminal {
+    chat: Child,
+    keys: Option<std::fs::File>,
+    closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Terminal {
+    fn open(n: &Node, path: &str, args: &[&str]) -> Self {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use std::os::unix::process::CommandExt;
+        let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        grantpt(&main).unwrap();
+        unlockpt(&main).unwrap();
+        let name = ptsname(&main, vec![]).unwrap().into_string().unwrap();
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+            .unwrap();
+        let size = rustix::termios::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&tty, size).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_chatum"));
+        c.args(args)
+            .env("CHATUM_HOME", &n.home)
+            .env("TERM", "xterm-256color")
+            .env("PATH", path)
+            // Never the clipboard of whoever runs the tests.
+            .env("WAYLAND_DISPLAY", "test")
+            .env_remove("DISPLAY")
+            .stdin(tty.try_clone().unwrap())
+            .stdout(tty.try_clone().unwrap())
+            .stderr(tty);
+        // Away from the terminal the tests run in.
+        unsafe {
+            c.pre_exec(|| Ok(rustix::process::setsid().map(|_| ())?));
+        }
+        let chat = c.spawn().unwrap();
+        drop(c);
+        let keys = std::fs::File::from(main);
+        let mut from = keys.try_clone().unwrap();
+        let output = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let to = output.clone();
+        let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = closing.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                let wait = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 50_000_000,
+                };
+                let mut fds = [PollFd::new(&from, PollFlags::IN)];
+                if poll(&mut fds, Some(&wait)) == Ok(0) {
+                    continue;
+                }
+                let Ok(n @ 1..) = from.read(&mut b) else {
+                    return;
+                };
+                to.lock().unwrap().extend(&b[..n]);
+            }
+        });
+        Self {
+            chat,
+            keys: Some(keys),
+            closing,
+            output,
+        }
+    }
+
+    /// The window disappears.
+    fn close(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        self.keys = None;
+    }
+
+    /// Waits for this output, and forgets it with everything before.
+    fn wait(&mut self, what: &str) {
+        until(what, || {
+            let mut o = self.output.lock().unwrap();
+            let at = o.windows(what.len()).position(|w| w == what.as_bytes());
+            at.map(|i| o.drain(..i + what.len())).is_some()
+        });
+    }
+
+    fn write(&mut self, s: &str) {
+        self.keys.as_ref().unwrap().write_all(s.as_bytes()).unwrap();
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.chat.kill();
+        let _ = self.chat.wait();
+    }
+}
+
+#[test]
+fn copying_in_a_real_terminal() {
+    let (a, b) = Node::pair();
+    // 201 characters: more than three rows.
+    let link = format!("https://a.sk/{}", "x".repeat(188));
+    let encoded = format!("aHR0cHM6Ly9hLnNrL3{}", "h4eH".repeat(3)); // its beginning in Base64
+    a.ok(&["send", "peer", &link]);
+    until("delivered", || a.log().contains("delivered"));
+    let (bin, clip) = (b.home.join("bin"), b.home.join("clip"));
+    std::fs::create_dir(&bin).unwrap();
+    let program = bin.join("wl-copy");
+    let script = format!(
+        "#!/bin/sh\ncat > {0}.new && mv {0}.new {0}\n",
+        clip.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let copied = || {
+        until("copied", || clip.exists());
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), link);
+        std::fs::remove_file(&clip).unwrap();
+    };
+
+    let mut t = Terminal::open(&b, &path, &[]);
+    t.wait("\x1b[?1006h"); // the mouse is on
+    // Only what changes is drawn, so spaces and characters that were there before are left out.
+    t.wait("/help");
+    t.wait(&"x".repeat(20));
+    // From the first character of the text down to the last column of the window.
+    t.write("\x1b[<0;28;3M\x1b[<32;79;7M\x1b[<0;79;7m");
+    t.wait(&format!("\x1b]52;c;{encoded}"));
+    copied();
+    t.write("\x1bOR\x1b[C\x03"); // F3, Right, Ctrl+C
+    t.wait(&format!("\x1b]52;c;{encoded}"));
+    copied();
+    // Alone: in one piece, and the mouse belongs to the terminal.
+    t.write("\x1bORv");
+    t.wait("\x1b[?1006l");
+    t.wait(&link);
+    t.write(" ");
+    t.wait("\x1b[?1006h");
+    t.wait(&"x".repeat(20));
+    t.wait("/help");
+    t.write("\x1bOP");
+    t.wait("Copying");
+    t.write("\x18");
+    t.wait("\x1b[?1006l");
+    until("quit", || t.chat.try_wait().unwrap().is_some());
+    assert!(t.chat.wait().unwrap().success());
+}
+
+#[test]
+fn closed_terminal_ends_the_chat() {
+    let (_a, b) = Node::pair();
+    let mut t = Terminal::open(&b, "/usr/bin:/bin", &[]);
+    t.wait("/help");
+    t.close();
+    until("the chat ends", || t.chat.try_wait().unwrap().is_some());
+
+    let file = b.home.join("saved");
+    let mut t = Terminal::open(&b, "/usr/bin:/bin", &["backup", file.to_str().unwrap()]);
+    t.wait("New password for the backup: ");
+    t.close();
+    until("the question ends", || t.chat.try_wait().unwrap().is_some());
+    assert!(!file.exists());
+}
+
+#[test]
+fn password_in_a_real_terminal() {
+    let n = Node::new(false);
+    let file = n.home.join("saved");
+    let ask = |second: &str| {
+        let mut t = Terminal::open(&n, "/usr/bin:/bin", &["backup", file.to_str().unwrap()]);
+        t.wait("New password for the backup: ");
+        t.write("long enougx\x7fh password\r");
+        t.wait("Repeat the password: ");
+        t.write(second);
+        until("end", || t.chat.try_wait().unwrap().is_some());
+        let ok = t.chat.wait().unwrap().success();
+        let shown = String::from_utf8_lossy(&t.output.lock().unwrap()).into_owned();
+        assert!(!shown.contains("enoug"), "{shown}");
+        (ok, file.exists())
+    };
+    assert_eq!(ask("another password\r"), (false, false));
+    assert_eq!(ask("long\x03"), (false, false));
+    assert_eq!(ask("long enough password\r"), (true, true));
+}
+
+#[test]
+fn commands_without_a_daemon() {
+    let mut n = Node::new(false);
+    n.kill();
+    assert!(n.ok(&["help"]).contains("chatum backup"));
+    assert!(n.ok(&["--version"]).contains(env!("CARGO_PKG_VERSION")));
+    n.fails(&["nonsense"], "unknown command");
+    n.fails(&["list"], "chatumd");
+    n.ok(&["export"]);
+    let made = |start: &str| {
+        let all = std::fs::read_dir(&n.home).unwrap();
+        all.filter(|f| {
+            let name = f.as_ref().unwrap().file_name();
+            name.to_str().unwrap().starts_with(start)
+        })
+        .count()
+    };
+    assert_eq!(made("chatum-export-"), 1);
+    // An unwritable place leaves nothing and says why.
+    n.fails(&["export", "/nonexistent/x.zip"], "cannot create");
+    std::fs::write(n.home.join("config.json"), "{broken").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_chatumd"))
+        .env("CHATUM_HOME", &n.home)
+        .output()
+        .unwrap();
+    let why = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && why.contains("invalid configuration"));
+}
+
+#[test]
+fn default_places_follow_xdg() {
+    let home = std::env::temp_dir().join(format!("chatum-xdg-{}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    let id = |data: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_chatum"))
+            .arg("id")
+            .env_remove("CHATUM_HOME")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", data)
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        o.stdout
+    };
+    // A relative path is invalid by the specification and must not depend on where we are.
+    let first = id("relative");
+    assert!(home.join(".local/share/chatum/identity.key").exists());
+    assert_eq!(first, id(""));
+    assert_ne!(first, id(home.join("data").to_str().unwrap()));
+    let dir = home.join("data/chatum");
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert!(!home.join("relative").exists());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// Only a chatumd may be stopped, never a program that happens to use the socket.
+#[test]
+fn another_program_on_the_socket_is_not_killed() {
+    let mut n = Node::new(false);
+    n.stop();
+    let socket = n.home.join("chatum.sock");
+    let _ours = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_chatumd"))
+        .env("CHATUM_HOME", &n.home)
+        .output()
+        .unwrap();
+    let why = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        !o.status.success() && why.contains("another program"),
+        "{why}"
+    );
+    assert!(socket.exists());
+}
+
+type Shown = std::sync::Arc<std::sync::Mutex<Vec<(u32, String, String)>>>;
+
+/// Stands for the desktop: remembers (replaced notification, title, text).
+struct Desktop(Shown);
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Desktop {
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        _app: String,
+        replaces: u32,
+        _icon: String,
+        title: String,
+        body: String,
+        _actions: Vec<String>,
+        _hints: std::collections::HashMap<String, zbus::OwnedVariant>,
+        _timeout: i32,
+    ) -> u32 {
+        let mut all = self.0.lock().unwrap();
+        all.push((replaces, title, body));
+        all.len() as u32
+    }
+}
+
+#[test]
+fn notifications_on_a_real_bus() {
+    let (mut a, b) = Node::pair();
+    let (conf, address) = (
+        a.home.join("bus.conf"),
+        format!("unix:path={}", a.home.join("bus").display()),
+    );
+    // No service directories: nothing of the real desktop can be started.
+    let text = format!(
+        "<busconfig><type>session</type><listen>{address}</listen><policy context=\"default\">\
+         <allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
+    );
+    std::fs::write(&conf, text).unwrap();
+    let bus = Command::new("dbus-daemon")
+        .arg(format!("--config-file={}", conf.display()))
+        .arg("--nofork")
+        .spawn();
+    let Ok(mut bus) = bus else {
+        return eprintln!("skipped: there is no dbus-daemon");
+    };
+    until("bus", || a.home.join("bus").exists());
+    let shown = Shown::default();
+    let (at, all) = (address.clone(), shown.clone());
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _c = zbus::connection::Builder::address(at.as_str())
+                .name("org.freedesktop.Notifications")
+                .serve_at("/org/freedesktop/Notifications", Desktop(all))
+                .build()
+                .await
+                .unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+    started.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    a.stop();
+    let cfg = std::fs::read_to_string(a.home.join("config.json")).unwrap();
+    let cfg = cfg.replace(
+        r#""notifications":false"#,
+        r#""notifications":true,"notification_text":true"#,
+    );
+    std::fs::write(a.home.join("config.json"), cfg).unwrap();
+    a.bus = address;
+    a.start();
+    let last = |n: usize| {
+        until("notification", || shown.lock().unwrap().len() >= n);
+        shown.lock().unwrap()[n - 1].clone()
+    };
+    b.ok(&["send", "peer", "<b>hi</b>"]);
+    let peer = || "peer".to_string();
+    assert_eq!(last(1), (0, peer(), "&lt;b&gt;hi&lt;/b&gt;".into()));
+    // The next one replaces it, so that they do not pile up.
+    b.ok(&["send", "peer", "again"]);
+    assert_eq!(last(2), (1, peer(), "Unread messages: 2\nagain".into()));
+    let c = Node::new(false);
+    c.ok(&["add", "peer", &a.id, &a.addr()]);
+    let (_, title, body) = last(3);
+    assert!(title == "chatum" && body.contains("wants to chat with you"));
+    bus.kill().unwrap();
+    bus.wait().unwrap();
+    // The daemon goes on without the desktop.
+    b.ok(&["send", "peer", "no desktop"]);
+    until("delivered", || a.log().contains("no desktop"));
+}
+
+/// For example on a full disk: what the user has written must not disappear.
+#[test]
+fn text_that_cannot_be_stored_stays_in_the_chat() {
+    let (a, b) = Node::pair();
+    let db = rusqlite::Connection::open(a.home.join("chatum.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER broken BEFORE INSERT ON messages
+         BEGIN SELECT RAISE(ABORT, 'ZZZZZZZZ'); END;",
+    )
+    .unwrap();
+    let mut t = Terminal::open(&a, "/usr/bin:/bin", &[]);
+    t.wait("/help");
+    until("contact", || a.ok(&["list"]).contains("online"));
+    t.write("precious\r");
+    t.wait("ZZZZZZZZ");
+    a.fails(&["send", "peer", "x"], "ZZZZZZZZ");
+    db.execute_batch("DROP TRIGGER broken").unwrap();
+    t.write("\r");
+    until("delivered", || b.log().contains("precious"));
+    assert_eq!(b.messages("received").len(), 1);
+}
+
+/// `chatum log peer | head -1` is normal, not a crash.
+#[test]
+fn closed_pipe_is_not_a_crash() {
+    let (a, _b) = Node::pair();
+    a.ok(&["send", "peer", "x"]);
+    for args in [&["log", "peer"][..], &["list"], &["help"], &["id"]] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_chatum"));
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let o = c
+            .args(args)
+            .env("CHATUM_HOME", &a.home)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let why = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!why.contains("panicked"), "{args:?}: {why}");
+    }
+}
+
+/// Without a desktop only the terminal could do it, and it does not say whether it has.
+#[test]
+fn chat_does_not_claim_to_have_copied() {
+    let (a, b) = Node::pair();
+    a.ok(&["send", "peer", "text"]);
+    until("received", || b.log().contains("text"));
+    let mut t = Terminal::open(&b, "/nonexistent", &[]);
+    t.wait("/help");
+    t.wait("text");
+    t.write("\x1bOR\x03"); // F3, Ctrl+C
+    t.wait("\x1b]52;c;dGV4dA==");
+    t.wait("Perhaps");
 }

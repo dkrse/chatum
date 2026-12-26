@@ -1,5 +1,99 @@
 # Changelog
 
+## 0.6.5 - 2026-12-26
+
+Works with 0.3 to 0.6.4. The database is the same.
+
+### Fixed
+- Copying did nothing in terminals that do not let programs set the clipboard, such as GNOME Terminal,
+  unless wl-clipboard, xclip or xsel was installed, and the chat still said "Copied". The chat sets the
+  clipboard itself now and says when it is not sure. What was copied stays after the chat ends.
+- Ctrl+Shift+C copies like Ctrl+C in terminals that pass it on to the chat.
+
+### Added
+- `packaging/test-clipboard.py` tests copying in a real GNOME, without a screen and in a sandbox.
+
+## 0.6.4 - 2026-12-26
+
+Works with 0.3 to 0.6.3. The database is the same.
+
+### Fixed
+- A message that could not be stored, for example on a full disk, disappeared from the chat. Its text
+  comes back to the input line now.
+- When the open contact was removed in another terminal, or a shown request was withdrawn, Enter sent
+  the text to the contact that was shown instead. The chat asks for a second Enter now.
+- `chatum log` and other commands crashed when their output was closed, as in `chatum log peer | head`.
+- Sizes just below a unit were shown as 1024.0 KiB instead of 1.0 MiB.
+
+## 0.6.3 - 2026-12-26
+
+Works with 0.3 to 0.6.2. Older versions can still use the database.
+
+### Fixed
+- `install.sh remove` could shorten `.bashrc`, `.zshrc` or `.shrc` when the disk was full. The file is
+  replaced only by a complete new one now.
+- When the terminal disappeared without ending the chat, the chat went on and used a whole processor.
+- An unfinished download damaged by a power failure is downloaded again instead of failing.
+- A contact could hold up a download so that stopping it had no effect.
+
+### Added
+- `packaging/test-install.sh` tests installing, updating and removing in a sandbox.
+
+### Changed
+- A host counts the parcels of a nearly full mailbox about three times faster.
+
+## 0.6.2 - 2026-12-26
+
+Works with 0.3 to 0.6.1. The database is the same.
+
+### Security
+- A stranger could send a request with an invisible name. It is shown with the beginning of the ID now.
+
+### Fixed
+- If the result of a finished download could not be stored, for example on a full disk, the file was
+  downloaded again and again under new names.
+
+### Changed
+- Notifications and `chatum files` no longer read the whole history, which stopped the daemon for a
+  moment when it was long.
+- Pasting a long text into the middle of a message no longer freezes the chat.
+- Moving the mouse does not draw the chat again.
+
+## 0.6.1 - 2026-12-26
+
+Works with 0.3 to 0.6.0.
+
+### Removed
+- F2 and the setting `send_key`: Enter always sends, Ctrl+Enter or Alt+Enter starts a new line. The
+  setting is ignored in an existing configuration.
+- Enter no longer copies after F3. Use V and copy with the terminal, or Ctrl+C.
+
+## 0.6.0 - 2026-12-26
+
+Works with 0.3 to 0.5.2. The database is the same as in 0.5.1 and 0.5.2.
+
+### Added
+- Copying from the chat with the mouse (select, or double-click a link or word) or with the keyboard (F3).
+  Long links are copied without line ends, and the selection does not reach into other windows.
+- F1 or `/help` in the chat shows all keys. They are no longer listed above the text being written.
+- The mouse wheel scrolls the history.
+
+### Changed
+- Ctrl+X quits the chat. Esc no longer does, and Ctrl+C copies the selected text.
+- Ctrl+Z cancels the last waiting message, instead of Ctrl+X.
+
+### Security
+- The warning about a request with the name of one of your contacts could be avoided with invisible
+  characters in the name.
+
+### Fixed
+- If deleting old mailbox data failed, for example on a full disk, messages received later could be
+  lost with the next restart of the daemon.
+- A mailbox request repeated after it had been taken back was not announced by a notification.
+- A mailbox that had just become full refused a parcel it already held when it was sent again.
+- The last wide character of a wrapped line could be missing in the chat.
+- End and Up in a long wrapped line being written could move the cursor to the wrong row.
+
 ## 0.5.2 - 2026-12-25
 
 Works with 0.3 to 0.5.1. Nothing important changes on Linux.

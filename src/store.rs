@@ -82,6 +82,29 @@ const MESSAGE: &str = "m.seq,m.outgoing,m.text,m.state,
     coalesce(strftime('%Y-%m-%d %H:%M',m.ts,'unixepoch','localtime'),'?'),
     m.cancelled,f.mid,f.name,f.size,f.state,f.detail,m.outgoing AND m.mailed>=2";
 
+/// CROSS JOIN: SQLite keeps this order, so it searches the few unread messages of every contact
+/// instead of going through the whole history.
+const UNREAD: &str = "SELECT m.peer,count(*),max(m.seq),m.text,m.cancelled
+     FROM contacts c CROSS JOIN messages m ON m.peer=c.id AND m.outgoing=0 AND m.state=0
+     GROUP BY m.peer HAVING max(m.seq)>?1 ORDER BY max(m.seq)";
+
+/// See `UNREAD` for the CROSS JOIN: there are far fewer files than messages.
+fn files_sql() -> String {
+    format!(
+        "SELECT {MESSAGE}, m.peer FROM files f CROSS JOIN messages m
+         ON f.peer=m.peer AND f.outgoing=m.outgoing AND f.mid=m.mid
+         ORDER BY m.seq DESC LIMIT ?1"
+    )
+}
+
+fn history_sql() -> String {
+    format!(
+        "SELECT {MESSAGE} FROM messages m LEFT JOIN files f
+         ON f.peer=m.peer AND f.outgoing=m.outgoing AND f.mid=m.mid
+         WHERE m.peer=?1 AND m.seq<?3 ORDER BY m.seq DESC LIMIT ?2"
+    )
+}
+
 fn message(r: &Row) -> rusqlite::Result<Message> {
     Ok(Message {
         seq: r.get(0)?,
@@ -130,12 +153,17 @@ impl Store {
         Self::init(Connection::open(path)?)
     }
 
+    /// Lets tests of other modules simulate problems.
+    #[cfg(test)]
+    pub fn run_sql(&self, sql: &str) {
+        self.db().execute_batch(sql).unwrap();
+    }
+
     #[cfg(test)]
     pub fn memory() -> Self {
         Self::init(Connection::open_in_memory().unwrap()).unwrap()
     }
 
-    /// For export: works with and without a running daemon and changes nothing.
     /// Fails if this version is too old for the database. Changes nothing.
     pub fn check_version(path: &Path) -> Result<()> {
         if !path.exists() {
@@ -150,6 +178,7 @@ impl Store {
         Ok(())
     }
 
+    /// For export: works with and without a running daemon and changes nothing.
     pub fn open_read_only(path: &Path) -> Result<Self> {
         if !path.exists() {
             bail!("there is no history yet");
@@ -283,6 +312,12 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        // Covers the counting for every new parcel. Without a new version of the database: it changes
+        // nothing for older programs.
+        c.execute_batch(
+            "DROP INDEX IF EXISTS held_box;
+             CREATE INDEX IF NOT EXISTS held_size ON held(box, sender, length(blob));",
+        )?;
         Ok(Self(Mutex::new(c)))
     }
 
@@ -766,11 +801,7 @@ impl Store {
     /// The last file messages of all contacts, the newest last.
     pub fn files(&self, limit: u32) -> Result<Vec<(String, Message)>> {
         let db = self.db();
-        let mut st = db.prepare_cached(&format!(
-            "SELECT {MESSAGE}, m.peer FROM messages m JOIN files f
-             ON f.peer=m.peer AND f.outgoing=m.outgoing AND f.mid=m.mid
-             ORDER BY m.seq DESC LIMIT ?1"
-        ))?;
+        let mut st = db.prepare_cached(&files_sql())?;
         let mut v: Vec<_> = st
             .query_map([limit], |r| Ok((r.get(12)?, message(r)?)))?
             .collect::<Result<_, _>>()?;
@@ -823,10 +854,7 @@ impl Store {
     pub fn unread_after(&self, seq: i64) -> Result<Vec<Unread>> {
         let db = self.db();
         // With max() SQLite guarantees that text comes from the row with the largest seq.
-        let mut st = db.prepare_cached(
-            "SELECT peer,count(*),max(seq),text,cancelled FROM messages WHERE outgoing=0 AND state=0
-             GROUP BY peer HAVING max(seq)>?1 ORDER BY max(seq)",
-        )?;
+        let mut st = db.prepare_cached(UNREAD)?;
         let rows = st.query_map([seq], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -861,11 +889,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Message>> {
         let db = self.db();
-        let mut st = db.prepare_cached(&format!(
-            "SELECT {MESSAGE} FROM messages m LEFT JOIN files f
-             ON f.peer=m.peer AND f.outgoing=m.outgoing AND f.mid=m.mid
-             WHERE m.peer=?1 AND m.seq<?3 ORDER BY m.seq DESC LIMIT ?2"
-        ))?;
+        let mut st = db.prepare_cached(&history_sql())?;
         let mut v: Vec<Message> = st
             .query_map(
                 params![peer.to_string(), limit, before.unwrap_or(i64::MAX)],
@@ -986,6 +1010,7 @@ mod tests {
     #[test]
     fn duplicates_and_receipts() {
         let s = store();
+        s.put_contact(P, "p", &[]).unwrap();
         assert!(s.receive(P, "m1", 0, "x").unwrap());
         assert!(!s.receive(P, "m1", 0, "x").unwrap());
         assert_eq!(s.unread(P).unwrap(), 1);
@@ -1042,5 +1067,138 @@ mod tests {
         s.queue(P, "a").unwrap();
         let m = next(&s).mid;
         assert_eq!(s.read_by_peer(PeerId([2; 32]), &[m]).unwrap(), 0);
+    }
+
+    fn meta() -> FileMeta {
+        FileMeta {
+            name: "a.txt".into(),
+            size: 5,
+            sha256: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn file_decisions() {
+        use file_state::*;
+        let s = store();
+        s.put_contact(P, "p", &[]).unwrap();
+        assert!(s.receive_file(P, "f", 0, &meta()).unwrap());
+        assert!(!s.receive_file(P, "f", 0, &meta()).unwrap());
+        let seq = s.history(P, 1).unwrap()[0].seq;
+        assert!(s.next_download(P).unwrap().is_none(), "not accepted yet");
+        assert!(s.decide_file(seq + 1, true).is_err());
+        s.decide_file(seq, true).unwrap();
+        assert!(s.decide_file(seq, true).is_err(), "already accepted");
+        assert_eq!(s.pending_receipts(P).unwrap(), ["f"], "counts as reading");
+        assert_eq!(s.next_download(P).unwrap().unwrap().size, 5);
+        assert!(s.next_result(P).unwrap().is_none());
+        // A failed one can be tried again; an old answer does not hide a new result.
+        s.file_finished(P, "f", FAILED, "why").unwrap();
+        assert_eq!(s.next_result(P).unwrap(), Some(("f".into(), FAILED)));
+        s.decide_file(seq, true).unwrap();
+        s.file_finished(P, "f", DONE, "/x").unwrap();
+        s.result_told(P, "f", FAILED).unwrap();
+        assert_eq!(s.next_result(P).unwrap(), Some(("f".into(), DONE)));
+        s.result_told(P, "f", DONE).unwrap();
+        assert!(s.next_result(P).unwrap().is_none());
+        assert!(s.decide_file(seq, true).is_err() && s.decide_file(seq, false).is_err());
+    }
+
+    #[test]
+    fn removing_a_contact_stops_everything() {
+        let s = store();
+        s.put_contact(P, "p", &["10.0.0.1:5".into()]).unwrap();
+        s.receive_file(P, "f", 0, &meta()).unwrap();
+        s.decide_file(s.history(P, 1).unwrap()[0].seq, true)
+            .unwrap();
+        s.queue(P, "waiting").unwrap();
+        assert_eq!(s.remove_contact(P).unwrap(), ["f"]);
+        assert!(s.contacts().unwrap().is_empty() && s.addrs(P).unwrap().is_empty());
+        assert!(s.next_download(P).unwrap().is_none());
+        // Added again: the old message is only announced as cancelled.
+        s.put_contact(P, "p", &[]).unwrap();
+        assert!(next(&s).cancelled);
+        assert_eq!(s.history(P, 10).unwrap().len(), 2, "history is kept");
+    }
+
+    #[test]
+    fn contact_names_are_unique() {
+        let s = store();
+        s.put_contact(P, "p", &[]).unwrap();
+        assert!(s.put_contact(PeerId([2; 32]), "p", &[]).is_err());
+        s.put_contact(P, "q", &["10.0.0.1:5".into()]).unwrap();
+        s.put_contact(PeerId([2; 32]), "p", &[]).unwrap();
+        assert_eq!(s.addrs(P).unwrap(), ["10.0.0.1:5"]);
+    }
+
+    #[test]
+    fn newer_database_is_refused_and_untouched() {
+        let dir = std::env::temp_dir().join(format!("chatum-newer-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("chatum.db");
+        Store::check_version(&db).unwrap();
+        assert!(!db.exists() && Store::open_read_only(&db).is_err());
+        drop(Store::open(&db).unwrap());
+        Store::check_version(&db).unwrap();
+        Store::check(&db).unwrap();
+        Store::open_read_only(&db).unwrap();
+        let sql = format!("PRAGMA user_version={}", VERSION + 1);
+        Connection::open(&db).unwrap().execute_batch(&sql).unwrap();
+        assert!(Store::check_version(&db).is_err() && Store::check(&db).is_err());
+        assert!(Store::open(&db).is_err() && Store::open_read_only(&db).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// These run in the only thread of the daemon, so they must not read the whole history.
+    #[test]
+    fn frequent_queries_do_not_scan_messages() {
+        let s = store();
+        let db = s.db();
+        for sql in [UNREAD, &files_sql(), &history_sql()] {
+            let mut st = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let n = st.parameter_count();
+            let plan: Vec<String> = st
+                .query_map(rusqlite::params_from_iter(vec![1; n]), |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let scans = |p: &String| p.starts_with("SCAN m") || p.starts_with("SCAN messages");
+            assert!(!plan.iter().any(scans), "{sql}: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn unread_of_each_contact_in_order() {
+        let s = store();
+        let q = PeerId([2; 32]);
+        s.put_contact(P, "p", &[]).unwrap();
+        s.put_contact(q, "q", &[]).unwrap();
+        s.receive(P, "1", 0, "old").unwrap();
+        s.receive(q, "1", 0, "q").unwrap();
+        s.receive(P, "2", 0, "new").unwrap();
+        s.receive(PeerId([3; 32]), "1", 0, "removed contact")
+            .unwrap();
+        s.queue(q, "mine").unwrap();
+        let v = s.unread_after(0).unwrap();
+        let v: Vec<_> = v
+            .iter()
+            .map(|u| (u.peer, u.count, u.text.as_str()))
+            .collect();
+        assert_eq!(v, [(q, 1, "q"), (P, 2, "new")]);
+    }
+
+    #[test]
+    fn last_files_in_order() {
+        let s = store();
+        for i in 0..5 {
+            s.receive(P, &format!("m{i}"), 0, "x").unwrap();
+            s.receive_file(P, &format!("f{i}"), 0, &meta()).unwrap();
+        }
+        let mids = |n| -> Vec<String> {
+            let v = s.files(n).unwrap();
+            v.into_iter().map(|(_, m)| m.file.unwrap().mid).collect()
+        };
+        assert_eq!(mids(2), ["f3", "f4"]);
+        assert_eq!(mids(50).len(), 5);
     }
 }

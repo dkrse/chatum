@@ -128,7 +128,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Node {
-    fn part(&self, peer: PeerId, mid: &str) -> PathBuf {
+    pub(super) fn part(&self, peer: PeerId, mid: &str) -> PathBuf {
         let id = &peer.to_string()[..16];
         self.downloads.join(format!(".chatum-{id}-{mid}.part"))
     }
@@ -180,7 +180,8 @@ impl Node {
                     }
                     Err(Stop::Failed(why)) => (file_state::FAILED, crate::text::printable(&why)),
                 };
-                if let Err(e) = self.store.file_finished(peer.id, &file.mid, state, &detail) {
+                // Not back to the start: that would download the file again and again.
+                while let Err(e) = self.store.file_finished(peer.id, &file.mid, state, &detail) {
                     log!("cannot store the result of a download: {e:#}");
                     sleep(Duration::from_secs(5)).await;
                 }
@@ -214,6 +215,7 @@ impl Node {
             out.set_len(0).await?;
             have = 0;
         }
+        let continued = have > 0;
         let result = self.receive_data(peer, conn, file, have, &mut out).await;
         // Always wait for the disk, so that the next attempt sees the right length.
         out.flush().await?;
@@ -225,6 +227,11 @@ impl Node {
         let (size, sha256) = blocking(move || hash_file(&p)).await?;
         if size != file.size || sha256 != file.sha256 {
             let _ = std::fs::remove_file(&part);
+            if continued {
+                // What was here before may be damaged, for example by a power failure.
+                log!("an unfinished download is damaged, starting again");
+                return Err(Stop::Again);
+            }
             return Err(Stop::Failed("the content does not match the offer".into()));
         }
         Ok(blocking(move || publish(&part, &dir, &name)).await?)
@@ -239,25 +246,34 @@ impl Node {
         out: &mut tokio::fs::File,
     ) -> Result<(), Stop> {
         let later = |e: anyhow::Error| Stop::Later(e);
-        let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| later(e.into()))?;
         let get = Frame::Get {
             mid: file.mid.clone(),
             offset: have,
         };
         let get = serde_json::to_vec(&get).map_err(|e| later(e.into()))?;
-        tx.write_all(&get).await.map_err(|e| later(e.into()))?;
-        let _ = tx.finish();
-        let mut status = [0];
-        match timeout(STALL, rx.read_exact(&mut status)).await {
-            Ok(Ok(())) if status[0] == READY => {}
-            Ok(Ok(())) => {
+        let ask = async {
+            let (mut tx, mut rx) = conn.open_bi().await?;
+            tx.write_all(&get).await?;
+            let _ = tx.finish();
+            let mut status = [0];
+            rx.read_exact(&mut status).await?;
+            anyhow::Ok((rx, status[0]))
+        };
+        // The sender decides when a stream may be opened, so even that can take forever.
+        let answer = tokio::select! {
+            r = timeout(STALL, ask) => r,
+            _ = peer.refetch.notified() => return Err(Stop::Again),
+        };
+        let mut rx = match answer {
+            Ok(Ok((rx, READY))) => rx,
+            Ok(Ok(_)) => {
                 return Err(Stop::Failed(
                     "the file is no longer available at the sender".into(),
                 ));
             }
-            Ok(Err(e)) => return Err(later(e.into())),
+            Ok(Err(e)) => return Err(later(e)),
             Err(_) => return Err(later(anyhow!("the sender does not respond"))),
-        }
+        };
         // Only now: more than all file streams together, so that they cannot block messages.
         conn.set_receive_window(VarInt::from_u32((MAX_UPLOADS as u32 + 1) * STREAM_WINDOW));
         let mut buf = vec![0; BLOCK];

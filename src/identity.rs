@@ -132,4 +132,21 @@ mod tests {
         assert!("\u{10d}".repeat(32).parse::<PeerId>().is_err());
         assert!(PeerId::from_spki(&[0; 44]).is_none());
     }
+
+    #[test]
+    fn key_file_is_private_and_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("chatum-key-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("identity.key");
+        let id = Identity::load_or_create(&file).unwrap().id;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Identity::load_or_create(&file).unwrap().id, id);
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let other = dir.join("other.key");
+        let new = Identity::load_or_create(&other).unwrap();
+        assert!(new.id != id && new.save(&file).is_err());
+        assert_eq!(Identity::load_or_create(&file).unwrap().id, id);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no leftovers");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

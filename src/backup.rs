@@ -320,4 +320,34 @@ mod tests {
         assert!(keep.iter().all(|f| dir.join(f).exists()));
         fs::remove_dir_all(dir).unwrap();
     }
+
+    /// The right password, but not what a backup contains.
+    #[test]
+    fn nonsense_is_not_restored() {
+        let dir = std::env::temp_dir().join(format!("chatum-nonsense-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = Paths {
+            config: dir.join("config.json"),
+            socket: dir.join("chatum.sock"),
+            downloads: dir.join("files"),
+            data: dir.clone(),
+        };
+        let key = ring::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = key.as_ref();
+        let head = (key.len() as u32).to_be_bytes();
+        let file = dir.join("backup");
+        for data in [
+            Vec::<u8>::new(),
+            vec![0xff; 100],
+            [&[0, 0, 0, 5][..], &b"wrong"[..]].concat(),
+            [&head[..], key].concat(),
+            [&head[..], key, &[7; 5000][..]].concat(),
+        ] {
+            fs::write(&file, seal(&data)).unwrap();
+            assert!(restore(&paths, &file, PW).is_err());
+            let left = fs::read_dir(&dir).unwrap().count();
+            assert_eq!(left, 1, "only the backup stays, {} bytes", data.len());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -283,6 +283,16 @@ impl Store {
                 [&from, &to, d],
             )?;
         }
+        // Repeated because our answer was lost: it needs no more space.
+        let held: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM held WHERE sender=?1 AND receiver=?2 AND id=?3)",
+            [from.as_str(), &to, id],
+            |r| r.get(0),
+        )?;
+        if held {
+            tx.commit()?;
+            return Ok(true);
+        }
         let (count, size, by_sender, count_sender): (i64, i64, i64, i64) = tx.query_row(
             "SELECT count(*), coalesce(sum(length(blob)),0),
                     coalesce(sum(CASE WHEN sender=?2 THEN length(blob) END),0),
@@ -784,18 +794,21 @@ impl Store {
     }
 
     pub fn prune_mail(&self) -> Result<()> {
-        self.db().execute_batch(&format!(
-            "BEGIN;
-             DELETE FROM held WHERE ts<unixepoch()-{KEEP_PARCELS}*86400;
+        // Not BEGIN and COMMIT in the batch: after an error the transaction would stay open and
+        // swallow everything stored later.
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute_batch(&format!(
+            "DELETE FROM held WHERE ts<unixepoch()-{KEEP_PARCELS}*86400;
              DELETE FROM parcels WHERE ts<unixepoch()-{KEEP_PARCELS}*86400;
              DELETE FROM parcels_sent WHERE parcel NOT IN (SELECT seq FROM parcels);
              DELETE FROM chains_in WHERE EXISTS(SELECT 1 FROM chains_in n WHERE n.peer=chains_in.peer
                  AND n.rowid>chains_in.rowid AND n.known>0
                  AND n.known<unixepoch()-{KEEP_CHAINS}*86400);
              DELETE FROM skipped WHERE NOT EXISTS(SELECT 1 FROM chains_in c
-                 WHERE c.peer=skipped.peer AND c.epoch=skipped.epoch);
-             COMMIT;"
+                 WHERE c.peer=skipped.peer AND c.epoch=skipped.epoch);"
         ))?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -1156,5 +1169,62 @@ mod tests {
         assert!(!on_disk());
         drop((b, mem));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repeating_the_last_parcel_that_fits_is_harmless() {
+        let h = Store::memory();
+        h.host_for(B).unwrap();
+        h.set_guests(B, Some(&[A])).unwrap();
+        for i in 0..MAX_SENDER_PARCELS {
+            assert!(h.deposit(A, B, &i.to_string(), None, b"x").unwrap());
+        }
+        let last = (MAX_SENDER_PARCELS - 1).to_string();
+        // The answer to the first attempt was lost.
+        assert!(h.deposit(A, B, &last, None, b"x").unwrap());
+        assert!(!h.deposit(A, B, "new", None, b"x").unwrap());
+        assert_eq!(h.hosting().unwrap()[0].1 as i64, MAX_SENDER_PARCELS);
+    }
+
+    /// Otherwise everything stored later would be lost with the next restart.
+    #[test]
+    fn failed_cleaning_leaves_no_open_transaction() {
+        let (a, _b) = pair();
+        a.db()
+            .execute_batch(
+                "INSERT INTO held(box,sender,receiver,id,ts,blob) VALUES('b','s','r','i',0,x'00');
+                 CREATE TRIGGER broken BEFORE DELETE ON held
+                 BEGIN SELECT RAISE(ABORT, 'disk problem'); END;",
+            )
+            .unwrap();
+        assert!(a.prune_mail().is_err());
+        assert!(a.db().is_autocommit());
+        a.queue(B, "x").unwrap();
+    }
+
+    #[test]
+    fn old_parcels_are_removed() {
+        let (a, b) = pair();
+        a.queue(B, "x").unwrap();
+        blobs(&a, A, B);
+        b.host_for(H).unwrap();
+        b.set_guests(H, Some(&[A])).unwrap();
+        b.deposit(A, H, "old", None, b"x").unwrap();
+        for s in [&a, &b] {
+            s.prune_mail().unwrap();
+        }
+        assert_eq!(b.hosting().unwrap(), [(H, 1, 1)], "still fresh");
+        for (s, t) in [(&a, "parcels"), (&b, "held")] {
+            s.db()
+                .execute_batch(&format!("UPDATE {t} SET ts=ts-31*86400"))
+                .unwrap();
+            s.prune_mail().unwrap();
+        }
+        assert_eq!(b.hosting().unwrap(), [(H, 0, 0)]);
+        for t in ["parcels", "parcels_sent"] {
+            let sql = format!("SELECT count(*) FROM {t}");
+            let n: i64 = a.db().query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{t}");
+        }
     }
 }

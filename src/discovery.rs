@@ -65,3 +65,24 @@ fn parse(b: &[u8]) -> Option<(PeerId, u16)> {
     let port = u16::from_be_bytes([rest[32], rest[33]]);
     (port != 0).then_some((id, port))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_announcements() {
+        let good = [&MAGIC[..], &[7; 32], &47700u16.to_be_bytes()].concat();
+        assert_eq!(parse(&good), Some((PeerId([7; 32]), 47700)));
+        for n in 0..good.len() {
+            assert_eq!(parse(&good[..n]), None, "length {n}");
+        }
+        assert_eq!(parse(&[&good[..], &[0]].concat()), None);
+        let mut other = good.clone();
+        other[7] = 2;
+        assert_eq!(parse(&other), None, "another version");
+        let mut no_port = good;
+        no_port[40..].fill(0);
+        assert_eq!(parse(&no_port), None);
+    }
+}

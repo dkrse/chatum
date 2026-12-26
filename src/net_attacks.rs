@@ -1097,3 +1097,151 @@ async fn host_cannot_cause_endless_updates() {
     assert!(asked > 60, "{asked}");
     assert!(told < 40, "{told} updates for a contact");
 }
+
+#[tokio::test]
+async fn invisible_names_are_replaced() {
+    let v = node();
+    for name in ["\u{200b}", " \u{2060}\u{200d} ", "\u{3164}\u{2800}"] {
+        let s = node();
+        let conn = s.handshake(v.id, addr(&v)).await.unwrap();
+        let f = Frame::Ask { name: name.into() };
+        assert_eq!(ask(&conn, &f).await.unwrap(), WAIT);
+        let all = v.store.requests().unwrap();
+        let r = all.iter().find(|r| r.peer == s.id).unwrap();
+        assert_eq!(r.name, s.id.to_string()[..8], "{name:?}");
+    }
+}
+
+/// For example when the disk with the database is full and the one with the files is not.
+#[tokio::test]
+async fn finished_file_is_not_downloaded_again_if_the_result_cannot_be_stored() {
+    let (v, e) = victim_and_evil();
+    befriend(&e, v.id);
+    let source = std::env::temp_dir().join(format!("chatum-source-{}", e.id));
+    std::fs::write(&source, "good").unwrap();
+    let path = source.to_str().unwrap();
+    e.store.queue_file(v.id, path, &meta("a", b"good")).unwrap();
+    e.hint(v.id, addr(&v));
+    let file = || v.store.history(e.id, 1).unwrap().pop()?.file;
+    until(|| file().is_some()).await;
+    let seq = v.store.history(e.id, 1).unwrap()[0].seq;
+    v.store.decide_file(seq, true).unwrap();
+    v.store.run_sql(
+        "CREATE TRIGGER broken BEFORE UPDATE ON files WHEN NEW.state=2
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    );
+    v.files_changed(e.id);
+    until(|| v.downloads.join("a").exists()).await;
+    sleep(Duration::from_secs(6)).await;
+    v.store.run_sql("DROP TRIGGER broken");
+    until(|| file().unwrap().state == file_state::DONE).await;
+    assert_eq!(std::fs::read_dir(&v.downloads).unwrap().count(), 1);
+    std::fs::remove_dir_all(&v.downloads).unwrap();
+    std::fs::remove_file(source).unwrap();
+}
+
+/// Two contacts, and a file from the second one that the first one has not accepted yet.
+async fn offered(content: &str) -> (Arc<Node>, Arc<Node>, std::path::PathBuf, i64) {
+    let (v, e) = victim_and_evil();
+    befriend(&e, v.id);
+    let source = std::env::temp_dir().join(format!("chatum-source-{}", e.id));
+    std::fs::write(&source, content).unwrap();
+    let path = source.to_str().unwrap();
+    let mid = e
+        .store
+        .queue_file(v.id, path, &meta("a", content.as_bytes()));
+    mid.unwrap();
+    e.hint(v.id, addr(&v));
+    until(|| !v.store.history(e.id, 1).unwrap().is_empty()).await;
+    let seq = v.store.history(e.id, 1).unwrap()[0].seq;
+    (v, e, source, seq)
+}
+
+/// After a power failure the end of an unfinished download may be damaged.
+#[tokio::test]
+async fn damaged_unfinished_download_is_repaired() {
+    for old in ["bad", "much longer than the file"] {
+        let (v, e, source, seq) = offered("good content").await;
+        let file = || v.store.history(e.id, 1).unwrap().remove(0).file.unwrap();
+        std::fs::create_dir(&v.downloads).unwrap();
+        std::fs::write(v.part(e.id, &file().mid), old).unwrap();
+        v.store.decide_file(seq, true).unwrap();
+        v.files_changed(e.id);
+        until(|| file().state != file_state::ACCEPTED).await;
+        assert_eq!(file().state, file_state::DONE, "{old}: {}", file().detail);
+        let got = std::fs::read_to_string(v.downloads.join("a")).unwrap();
+        assert_eq!(got, "good content");
+        assert_eq!(std::fs::read_dir(&v.downloads).unwrap().count(), 1);
+        std::fs::remove_dir_all(&v.downloads).unwrap();
+        std::fs::remove_file(source).unwrap();
+    }
+}
+
+/// A contact that allows no more streams must not hold a download the user has stopped.
+#[tokio::test]
+async fn waiting_download_can_be_stopped() {
+    let (v, e) = victim_and_evil();
+    let c = e.connect(v.id, addr(&v)).await.unwrap();
+    let f = Frame::File {
+        mid: MID.into(),
+        ts: 0,
+        file: meta("a", b"good"),
+    };
+    request(&c, &f).await.unwrap();
+    c.set_max_concurrent_bi_streams(VarInt::from_u32(0));
+    let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (c2, seen) = (c.clone(), gets.clone());
+    tokio::spawn(async move {
+        while let Ok((mut tx, mut rx)) = c2.accept_bi().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let data = rx.read_to_end(MAX_MAIL_FRAME).await.unwrap_or_default();
+                if let Ok(Frame::Get { .. }) = serde_json::from_slice(&data) {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = tx.write_all(ACK).await;
+                let _ = tx.finish();
+            });
+        }
+    });
+    let conn = v.peer(e.id).unwrap().live().unwrap();
+    let mut held = vec![];
+    while let Ok(s) = timeout(Duration::from_millis(300), conn.open_bi()).await {
+        held.push(s.unwrap());
+    }
+    let seq = v.store.history(e.id, 1).unwrap()[0].seq;
+    for accept in [true, false] {
+        v.store.decide_file(seq, accept).unwrap();
+        v.files_changed(e.id);
+        sleep(Duration::from_millis(300)).await;
+    }
+    c.set_max_concurrent_bi_streams(VarInt::from_u32(100));
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(gets.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let _ = std::fs::remove_dir_all(&v.downloads);
+}
+
+/// A message that cannot be stored must not be confirmed, or it would be lost.
+#[tokio::test]
+async fn message_is_not_lost_when_the_disk_is_full() {
+    let (v, e) = victim_and_evil();
+    befriend(&e, v.id);
+    v.store.run_sql(
+        "CREATE TRIGGER broken BEFORE INSERT ON messages
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    );
+    e.store.queue(v.id, "important").unwrap();
+    e.hint(v.id, addr(&v));
+    until(|| e.online(v.id)).await;
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(e.store.history(v.id, 1).unwrap()[0].state, 0);
+    v.store.run_sql("DROP TRIGGER broken");
+    let t = Instant::now();
+    while e.store.history(v.id, 1).unwrap()[0].state == 0 {
+        assert!(t.elapsed() < Duration::from_secs(60));
+        sleep(Duration::from_millis(50)).await;
+    }
+    let got = v.store.history(e.id, 10).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, "important");
+}

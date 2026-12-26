@@ -232,15 +232,22 @@ fn handle(node: &Arc<Node>, req: Request, port: u16) -> Result<Response> {
             node.sync_all();
         }
         Request::Send { id, text } => {
-            let id = known(&id)?;
-            if text.trim().is_empty() {
-                bail!("the message is empty");
+            let store = || {
+                let id = known(&id)?;
+                if text.trim().is_empty() {
+                    bail!("the message is empty");
+                }
+                if text.len() > MAX_TEXT {
+                    bail!("the message is too long (maximum {} KiB)", MAX_TEXT / 1024);
+                }
+                node.store.queue(id, &text)?;
+                node.wake(id);
+                Ok(())
+            };
+            if let Err(e) = store() {
+                let error = format!("{e:#}");
+                return Ok(Response::NotSent { text, error });
             }
-            if text.len() > MAX_TEXT {
-                bail!("the message is too long (maximum {} KiB)", MAX_TEXT / 1024);
-            }
-            node.store.queue(id, &text)?;
-            node.wake(id);
         }
         Request::SendFile {
             id,
@@ -353,5 +360,19 @@ fn add_progress(node: &Node, peer: PeerId, m: &mut Message) {
             file_state::ACCEPTED | file_state::FAILED => node.progress(peer, &f.mid),
             _ => 0,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(valid_name(" Jana N ").unwrap(), "Jana N");
+        assert!(valid_name(&"\u{10d}".repeat(MAX_NAME)).is_ok());
+        for bad in ["", "  ", "a\nb", "a\x1b", &"x".repeat(MAX_NAME + 1)] {
+            assert!(valid_name(bad).is_err(), "{bad:?}");
+        }
     }
 }
